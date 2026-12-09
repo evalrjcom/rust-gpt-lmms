@@ -17,29 +17,79 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-24.04]
+        os: [windows-2022, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Windows CMake compatibility
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          python -m pip install cmake==3.31.6
+          $scripts = python -c "import sysconfig; print(sysconfig.get_path('scripts'))"
+          Add-Content -Path $env:GITHUB_PATH -Value $scripts
       - name: Linux system dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build pkg-config libasound2-dev libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev libxrender-dev libxfixes-dev libpango1.0-dev libgl1-mesa-dev libglu1-mesa-dev
+      - run: cmake --version
       - run: cargo test
       - run: cargo build --release
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package
+          Copy-Item target/release/rust-gpt-lmms.exe,README.md,CHANGELOG.md package/
+          Compress-Archive -Path package/* -DestinationPath rust-gpt-lmms-windows-x64.zip
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: |
+          tar -czf rust-gpt-lmms-linux-x64.tar.gz -C target/release rust-gpt-lmms -C ../.. README.md CHANGELOG.md
       - name: Windows executable
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: rust-gpt-lmms-windows-x64
-          path: target/release/rust-gpt-lmms.exe
+          path: rust-gpt-lmms-windows-x64.zip
           if-no-files-found: error
       - name: Linux executable
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           name: rust-gpt-lmms-linux-x64
-          path: target/release/rust-gpt-lmms
+          path: rust-gpt-lmms-linux-x64.tar.gz
           if-no-files-found: error
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [core, desktop]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rust-gpt-lmms-*
+          path: dist
+          merge-multiple: true
+      - name: Publish versioned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+          test -n "$version"
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; not overwriting it."
+            exit 0
+          fi
+          (cd dist && sha256sum *.zip *.tar.gz > SHA256SUMS.txt)
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "Rust GPT LMMS $tag" --notes-file CHANGELOG.md --prerelease

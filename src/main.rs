@@ -81,7 +81,10 @@ fn main() {
     editor.set_frame(FrameType::NoBox);
     let ds = state.clone();
     editor.draw(move |f| {
-        let x=f.x(); let y=f.y(); let model=ds.borrow(); let p=&model.p;
+        let x=f.x(); let y=f.y();
+        // Native file dialogs can pump redraw events while the model is borrowed.
+        let Ok(model)=ds.try_borrow() else { return; };
+        let p=&model.p;
         rect(x,y,f.w(),f.h(),BG);
         rect(x,y,1096,34,PANEL);
         text("BEAT / BASSLINE EDITOR   •   Click steps; click track name to select",x+10,y,720,34,TEXT);

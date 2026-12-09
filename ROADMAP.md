@@ -1,8 +1,9 @@
 # Development roadmap
 
 ## 0.2 – real-time engine
-- Move synthesis to a bounded audio worker with a sample clock, live mixer parameters, sample-accurate scheduling and playhead.
-- Add variable-length MIDI note events, velocity, quantization, undo/redo and non-destructive editing.
+- Implemented streaming sample clock, live mixer parameters, step scheduling, playhead and bounded undo/redo.
+- Remaining: profile callback performance and verify audio on real Windows/Linux hardware.
+- Add variable-length MIDI note events, velocity, quantization and non-destructive editing.
 - Add project dirty flag, crash recovery and atomic project saving.
 - Add MIDI keyboard input and MIDI file import/export.
 

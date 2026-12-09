@@ -239,3 +239,139 @@ mod tests {
         assert!(x.chunks_exact(2).all(|s| s[1].abs() < 1e-6));
     }
 }
+
+// A sample-clock sequencer used by the live desktop playback source.
+// Changes are applied at short block boundaries, without replacing the sink.
+#[derive(Clone)]
+struct ActiveVoice {
+    track: usize, voice: Voice, pitch: u8, age: usize, length: usize,
+    gate: f32, seed: u32,
+}
+pub struct LiveSequencer {
+    project: Project,
+    mode: Mode,
+    looping: bool,
+    next_step: usize,
+    playing_step: Option<usize>,
+    remaining: usize,
+    boundary: f64,
+    frame: usize,
+    voices: Vec<ActiveVoice>,
+    mix: [(f32, f32); TRACKS],
+}
+impl LiveSequencer {
+    pub fn new(project: Project, mode: Mode, looping: bool) -> Result<Self, String> {
+        project.validate()?;
+        let mut s = Self { project, mode, looping, next_step: 0, playing_step: None,
+            remaining: 0, boundary: 0.0, frame: 0, voices: Vec::with_capacity(TRACKS * PITCHES * 6),
+            mix: [(0.0, 0.0); TRACKS] };
+        s.refresh_mix();
+        Ok(s)
+    }
+    pub fn update(&mut self, project: Project) -> Result<(), String> {
+        project.validate()?;
+        self.project = project;
+        self.refresh_mix();
+        Ok(())
+    }
+    pub fn step(&self) -> Option<usize> { self.playing_step }
+    fn refresh_mix(&mut self) {
+        let solo = self.project.tracks.iter().any(|t| t.solo && !t.mute);
+        for (i, t) in self.project.tracks.iter().enumerate() {
+            let angle = (t.pan + 1.0) * std::f32::consts::FRAC_PI_4;
+            self.mix[i] = if t.mute || (solo && !t.solo) { (0.0, 0.0) }
+                else { (angle.cos() * t.gain, angle.sin() * t.gain) };
+        }
+    }
+    fn start_step(&mut self) -> bool {
+        let bars = if matches!(self.mode, Mode::Song) { self.project.song_bars() } else { 1 };
+        if self.next_step >= bars * STEPS {
+            if !self.looping { self.playing_step = None; return false; }
+            self.next_step = 0;
+        }
+        let n = self.next_step;
+        let bar = n / STEPS;
+        let step = n % STEPS;
+        let sp = RATE as f64 * 60.0 / self.project.bpm as f64 / 4.0;
+        // Round absolute boundaries to prevent fractional-frame drift.
+        self.boundary += sp;
+        self.remaining = (self.boundary.round() as usize).saturating_sub(self.frame).max(1);
+        self.playing_step = Some(n);
+        self.next_step += 1;
+        let gate = (sp / RATE as f64 * 0.85) as f32;
+        for (i, t) in self.project.tracks.iter().enumerate() {
+            if matches!(self.mode, Mode::Song) && !t.bars[bar] { continue; }
+            let length = ((if t.voice.drum() { 0.32 } else { gate + 0.04 }) * RATE as f32) as usize;
+            for row in 0..PITCHES {
+                let triggered = (row == 0 && t.steps[step]) || (!t.voice.drum() && t.notes[row][step]);
+                if triggered {
+                    let pitch = LOW_NOTE + row as u8;
+                    self.voices.push(ActiveVoice { track: i, voice: t.voice, pitch, age: 0, length, gate,
+                        seed: 1 + (i * 193 + bar * 53 + step * 7 + pitch as usize) as u32 });
+                }
+            }
+        }
+        true
+    }
+    pub fn next_frame(&mut self) -> Option<[f32; 2]> {
+        if self.remaining == 0 && !self.start_step() { return None; }
+        let mut out = [0.0_f32; 2];
+        for v in &mut self.voices {
+            let (l, r) = self.mix[v.track];
+            // Advance even muted voices so unmuting cannot restart old notes.
+            if l != 0.0 || r != 0.0 {
+                let x = hit(v.voice, v.pitch, v.age as f32 / RATE as f32, v.gate, &mut v.seed);
+                out[0] += x * l; out[1] += x * r;
+            }
+            v.age += 1;
+        }
+        self.voices.retain(|v| v.age < v.length);
+        self.remaining -= 1;
+        self.frame += 1;
+        let gain = self.project.master * 0.72;
+        let fade = if !self.looping && self.remaining < 128 && self.next_step >= (if matches!(self.mode, Mode::Song) { self.project.song_bars() } else { 1 }) * STEPS {
+            (self.remaining as f32 / 128.0).min(1.0)
+        } else { 1.0 };
+        Some([(out[0] * gain).tanh() * fade, (out[1] * gain).tanh() * fade])
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    #[test]
+    fn live_clock_pattern_length_and_end() {
+        let mut s = LiveSequencer::new(Project::demo(), Mode::Pattern, false).unwrap();
+        let mut count = 0;
+        while let Some(v) = s.next_frame() {
+            assert!(v.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
+            count += 1;
+        }
+        assert_eq!(count, RATE as usize * 2);
+        assert_eq!(s.step(), None);
+    }
+    #[test]
+    fn live_mute_and_master_update_without_restart() {
+        let mut p = Project::demo();
+        let mut s = LiveSequencer::new(p.clone(), Mode::Pattern, true).unwrap();
+        assert!((0..500).any(|_| s.next_frame().unwrap()[0].abs() > 0.01));
+        p.master = 0.0;
+        s.update(p.clone()).unwrap();
+        assert!((0..100).all(|_| s.next_frame().unwrap() == [0.0, 0.0]));
+        p.master = 1.0;
+        s.update(p).unwrap();
+        assert!((0..500).any(|_| s.next_frame().unwrap()[0].abs() > 0.01));
+    }
+    #[test]
+    fn live_loop_wrap_and_tempo_edit() {
+        let mut p = Project::default();
+        let mut s = LiveSequencer::new(p.clone(), Mode::Pattern, true).unwrap();
+        for _ in 0..RATE as usize * 2 { s.next_frame().unwrap(); }
+        assert_eq!(s.step(), Some(15));
+        s.next_frame().unwrap();
+        assert_eq!(s.step(), Some(0));
+        p.bpm = 240; s.update(p).unwrap();
+        for _ in 0..6000 { s.next_frame().unwrap(); }
+        assert!(s.step().unwrap() >= 1);
+    }
+}

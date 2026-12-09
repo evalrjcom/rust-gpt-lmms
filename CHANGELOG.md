@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 — live playback prerelease
+- Added sample-clock streaming synthesis, live mixer/tempo/pattern updates, transport playhead and bounded undo/redo.
+- Added three streaming engine tests and release packaging for Windows and Linux.
+- Pinned Windows runner and CMake to address the native FLTK build failure.
+- Release publication is gated on successful tests and both desktop builds; hardware audio validation remains outstanding.
+
 ## 0.1.0
 - Added independent Rust project and FLTK workstation.
 - Added step sequencer, piano roll and repeating-pattern song arrangement.

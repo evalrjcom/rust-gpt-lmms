@@ -5,21 +5,40 @@ use std::{f32::consts::TAU, path::Path};
 pub const TRACKS: usize = 8;
 pub const STEPS: usize = 16;
 pub const BARS: usize = 8;
+pub const PATTERNS: usize = 4;
 pub const PITCHES: usize = 24;
 pub const LOW_NOTE: u8 = 48;
 pub const RATE: u32 = 44100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub enum Voice { Kick, Snare, Hat, Clap, Sine, Triangle, Saw, Square }
+pub enum Voice { Kick, Snare, Hat, Clap, Sine, Triangle, Saw, Square, Triple, Fm }
 impl Voice {
-    pub const ALL: [Self; 8] = [Self::Kick, Self::Snare, Self::Hat, Self::Clap, Self::Sine, Self::Triangle, Self::Saw, Self::Square];
+    pub const ALL: [Self; 10] = [Self::Kick, Self::Snare, Self::Hat, Self::Clap, Self::Sine, Self::Triangle, Self::Saw, Self::Square, Self::Triple, Self::Fm];
     pub fn name(self) -> &'static str { match self {
         Self::Kick => "Kick", Self::Snare => "Snare", Self::Hat => "Hi-hat", Self::Clap => "Clap",
-        Self::Sine => "Sine", Self::Triangle => "Triangle", Self::Saw => "Saw", Self::Square => "Square",
+        Self::Sine => "Sine", Self::Triangle => "Triangle", Self::Saw => "Saw", Self::Square => "Square", Self::Triple => "Triple oscillator", Self::Fm => "FM synth",
     }}
     pub fn drum(self) -> bool { matches!(self, Self::Kick | Self::Snare | Self::Hat | Self::Clap) }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Pattern {
+    pub steps: [bool; STEPS],
+    pub notes: [[bool; STEPS]; PITCHES],
+    #[serde(default)]
+    pub lengths: [[u8; STEPS]; PITCHES],
+    #[serde(default)]
+    pub velocities: [[u8; STEPS]; PITCHES],
+}
+impl Default for Pattern {
+    fn default() -> Self { Self { steps: [false; STEPS], notes: [[false; STEPS]; PITCHES], lengths: [[0; STEPS]; PITCHES], velocities: [[0; STEPS]; PITCHES] } }
+}
+impl Pattern {
+    fn validate(&self) -> bool {
+        self.lengths.iter().flatten().all(|&v| v <= STEPS as u8)
+            && self.velocities.iter().flatten().all(|&v| v <= 127)
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Track {
     pub voice: Voice,
@@ -27,6 +46,10 @@ pub struct Track {
     // Every cell is a sixteenth note. Each track has its own polyphonic pattern.
     pub notes: [[bool; STEPS]; PITCHES],
     pub bars: [bool; BARS],
+    #[serde(default)] pub extra: [Pattern; PATTERNS - 1],
+    #[serde(default)] pub lengths: [[u8; STEPS]; PITCHES],
+    #[serde(default)] pub velocities: [[u8; STEPS]; PITCHES],
+    #[serde(default)] pub clip_patterns: [u8; BARS],
     pub gain: f32,
     pub pan: f32,
     pub mute: bool,
@@ -35,7 +58,20 @@ pub struct Track {
 impl Track {
     fn new(voice: Voice) -> Self {
         Self { voice, steps: [false; STEPS], notes: [[false; STEPS]; PITCHES],
-            bars: [false; BARS], gain: 0.55, pan: 0.0, mute: false, solo: false }
+            bars: [false; BARS], extra: std::array::from_fn(|_| Pattern::default()), lengths: [[0; STEPS]; PITCHES], velocities: [[0; STEPS]; PITCHES], clip_patterns: [0; BARS], gain: 0.55, pan: 0.0, mute: false, solo: false }
+    }
+    pub fn pattern(&self, slot: usize) -> Pattern {
+        if slot == 0 { Pattern { steps: self.steps, notes: self.notes, lengths: self.lengths, velocities: self.velocities } }
+        else { self.extra[slot - 1].clone() }
+    }
+    pub fn set_pattern(&mut self, slot: usize, p: Pattern) {
+        if slot == 0 { self.steps = p.steps; self.notes = p.notes; self.lengths = p.lengths; self.velocities = p.velocities; }
+        else { self.extra[slot - 1] = p; }
+    }
+    pub fn move_clip(&mut self, from: usize, to: usize) -> bool {
+        if from >= BARS || to >= BARS || from == to || !self.bars[from] || self.bars[to] { return false; }
+        self.bars[to] = true; self.clip_patterns[to] = self.clip_patterns[from];
+        self.bars[from] = false; self.clip_patterns[from] = 0; true
     }
 }
 
@@ -45,10 +81,13 @@ pub struct Project {
     pub bpm: u16,
     pub master: f32,
     pub tracks: [Track; TRACKS],
+    #[serde(default)] pub preview: u8,
+    // 0 = stopped; 1..=PATTERNS = requested clip. Latched by the engine on bar boundaries.
+    #[serde(default)] pub session: [u8; TRACKS],
 }
 impl Default for Project {
     fn default() -> Self {
-        Self { version: 1, bpm: 120, master: 0.75,
+        Self { version: 1, bpm: 120, master: 0.75, preview: 0, session: [0; TRACKS],
             tracks: std::array::from_fn(|i| Track::new(Voice::ALL[i])) }
     }
 }
@@ -68,13 +107,26 @@ impl Project {
         }
         p.tracks[5].gain = 0.27;
         for b in 0..4 { for t in 0..6 { p.tracks[t].bars[b] = true; } }
+        for t in 0..6 {
+            p.session[t] = 1;
+            let mut variation = p.tracks[t].pattern(0);
+            if t < 4 { variation.steps[15] = true; }
+            else { variation.notes[7][15] = true; }
+            p.tracks[t].set_pattern(1, variation);
+            p.tracks[t].clip_patterns[3] = 1;
+        }
         p
     }
     pub fn validate(&self) -> Result<(), String> {
         if self.version != 1 { return Err("Unsupported project version".into()); }
         if !(40..=240).contains(&self.bpm) { return Err("BPM must be 40–240".into()); }
         if !self.master.is_finite() || !(0.0..=1.0).contains(&self.master) { return Err("Invalid master gain".into()); }
+        if self.preview as usize >= PATTERNS || self.session.iter().any(|&v| v as usize > PATTERNS) { return Err("Invalid pattern selection".into()); }
         for t in &self.tracks {
+            if t.clip_patterns.iter().any(|&v| v as usize >= PATTERNS)
+                || !t.pattern(0).validate() || t.extra.iter().any(|p| !p.validate()) {
+                return Err("Invalid clip, note length or velocity".into());
+            }
             if !t.gain.is_finite() || !(0.0..=1.0).contains(&t.gain)
                 || !t.pan.is_finite() || !(-1.0..=1.0).contains(&t.pan) {
                 return Err("Invalid mixer values".into());
@@ -102,7 +154,7 @@ impl Project {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum Mode { Pattern, Song }
+pub enum Mode { Pattern, Song, Session }
 
 fn noise(seed: &mut u32) -> f32 {
     *seed ^= *seed << 13; *seed ^= *seed >> 17; *seed ^= *seed << 5;
@@ -125,6 +177,8 @@ fn hit(voice: Voice, pitch: u8, seconds: f32, gate: f32, seed: &mut u32) -> f32 
             let harmonics = ((RATE as f32 * 0.45 / hz) as usize).clamp(1, 12);
             let value = match voice {
                 Voice::Sine => (TAU * phase).sin(),
+                Voice::Triple => ((TAU * phase).sin() + 0.55 * (TAU * seconds * hz * 1.006).sin() + 0.4 * (TAU * seconds * hz * 0.5).sin()) / 1.95,
+                Voice::Fm => (TAU * phase + 1.8 * (-seconds * 5.0).exp() * (TAU * phase * 2.0).sin()).sin(),
                 Voice::Triangle => (1..=harmonics).step_by(2).map(|n| {
                     let sign = if n % 4 == 1 { 1.0 } else { -1.0 };
                     sign * (TAU * phase * n as f32).sin() / (n * n) as f32
@@ -142,51 +196,11 @@ fn hit(voice: Voice, pitch: u8, seconds: f32, gate: f32, seed: &mut u32) -> f32 
 // One rounded boundary per step avoids cumulative timing drift. Stereo mix is
 // deterministic and shared by playback and export; tails stop at the song boundary.
 pub fn render(p: &Project, mode: Mode) -> Result<Vec<f32>, String> {
-    p.validate()?;
-    let bars = match mode { Mode::Pattern => 1, Mode::Song => p.song_bars() };
-    let sp = RATE as f64 * 60.0 / p.bpm as f64 / 4.0;
-    let frames = (sp * (bars * STEPS) as f64).round() as usize;
-    let mut out = vec![0.0_f32; frames * 2];
-    let solo = p.tracks.iter().any(|t| t.solo && !t.mute);
-    for (ti, t) in p.tracks.iter().enumerate() {
-        if t.mute || (solo && !t.solo) || t.gain == 0.0 { continue; }
-        let angle = (t.pan + 1.0) * std::f32::consts::FRAC_PI_4;
-        let (left, right) = (angle.cos() * t.gain, angle.sin() * t.gain);
-        for bar in 0..bars {
-            if matches!(mode, Mode::Song) && !t.bars[bar] { continue; }
-            for step in 0..STEPS {
-                let start = (sp * (bar * STEPS + step) as f64).round() as usize;
-                let mut pitches = Vec::with_capacity(PITCHES + 1);
-                if t.steps[step] { pitches.push(LOW_NOTE); }
-                if !t.voice.drum() {
-                    for row in 0..PITCHES {
-                        let pitch = LOW_NOTE + row as u8;
-                        if t.notes[row][step] && !pitches.contains(&pitch) { pitches.push(pitch); }
-                    }
-                }
-                let gate = (sp / RATE as f64 * 0.85) as f32;
-                let duration = if t.voice.drum() { 0.32 } else { gate + 0.04 };
-                let count = ((duration * RATE as f32) as usize).min(frames.saturating_sub(start));
-                for pitch in pitches {
-                    let mut seed = 1 + (ti * 193 + bar * 53 + step * 7 + pitch as usize) as u32;
-                    for j in 0..count {
-                        let v = hit(t.voice, pitch, j as f32 / RATE as f32, gate, &mut seed);
-                        let k = (start + j) * 2;
-                        out[k] += v * left; out[k+1] += v * right;
-                    }
-                }
-            }
-        }
-    }
-    // Soft saturation bounds output without integer overflow or hard clipping.
-    for sample in &mut out { *sample = (*sample * p.master * 0.72).tanh(); }
-    // Small final fade prevents a discontinuity when repeating the buffer.
-    let fade = frames.min(128);
-    for j in 0..fade {
-        let k = (frames - fade + j) * 2;
-        let g = (fade - j - 1) as f32 / fade as f32;
-        out[k] *= g; out[k+1] *= g;
-    }
+    let mut engine = LiveSequencer::new(p.clone(), mode, false)?;
+    let bars = if matches!(mode, Mode::Song) { p.song_bars() } else { 1 };
+    let frames = (RATE as f64 * 60.0 / p.bpm as f64 * 4.0 * bars as f64).round() as usize;
+    let mut out = Vec::with_capacity(frames * 2);
+    while let Some(frame) = engine.next_frame() { out.extend_from_slice(&frame); }
     Ok(out)
 }
 
@@ -245,7 +259,7 @@ mod tests {
 #[derive(Clone)]
 struct ActiveVoice {
     track: usize, voice: Voice, pitch: u8, age: usize, length: usize,
-    gate: f32, seed: u32,
+    gate: f32, seed: u32, velocity: f32,
 }
 pub struct LiveSequencer {
     project: Project,
@@ -258,13 +272,15 @@ pub struct LiveSequencer {
     frame: usize,
     voices: Vec<ActiveVoice>,
     mix: [(f32, f32); TRACKS],
+    session: [u8; TRACKS],
+    peaks: [f32; TRACKS],
 }
 impl LiveSequencer {
     pub fn new(project: Project, mode: Mode, looping: bool) -> Result<Self, String> {
         project.validate()?;
         let mut s = Self { project, mode, looping, next_step: 0, playing_step: None,
             remaining: 0, boundary: 0.0, frame: 0, voices: Vec::with_capacity(TRACKS * PITCHES * 6),
-            mix: [(0.0, 0.0); TRACKS] };
+            mix: [(0.0, 0.0); TRACKS], session: [0; TRACKS], peaks: [0.0; TRACKS] };
         s.refresh_mix();
         Ok(s)
     }
@@ -275,6 +291,8 @@ impl LiveSequencer {
         Ok(())
     }
     pub fn step(&self) -> Option<usize> { self.playing_step }
+    pub fn session(&self) -> [u8; TRACKS] { self.session }
+    pub fn take_peaks(&mut self) -> [f32; TRACKS] { std::mem::take(&mut self.peaks) }
     fn refresh_mix(&mut self) {
         let solo = self.project.tracks.iter().any(|t| t.solo && !t.mute);
         for (i, t) in self.project.tracks.iter().enumerate() {
@@ -298,15 +316,26 @@ impl LiveSequencer {
         self.remaining = (self.boundary.round() as usize).saturating_sub(self.frame).max(1);
         self.playing_step = Some(n);
         self.next_step += 1;
-        let gate = (sp / RATE as f64 * 0.85) as f32;
+        if step == 0 && matches!(self.mode, Mode::Session) { self.session = self.project.session; }
         for (i, t) in self.project.tracks.iter().enumerate() {
-            if matches!(self.mode, Mode::Song) && !t.bars[bar] { continue; }
-            let length = ((if t.voice.drum() { 0.32 } else { gate + 0.04 }) * RATE as f32) as usize;
+            let slot = match self.mode {
+                Mode::Pattern => self.project.preview as usize,
+                Mode::Song => { if !t.bars[bar] { continue; } t.clip_patterns[bar] as usize }
+                Mode::Session => { if self.session[i] == 0 { continue; } self.session[i] as usize - 1 }
+            };
+            let pattern = t.pattern(slot);
             for row in 0..PITCHES {
-                let triggered = (row == 0 && t.steps[step]) || (!t.voice.drum() && t.notes[row][step]);
+                let triggered = (row == 0 && pattern.steps[step]) || (!t.voice.drum() && pattern.notes[row][step]);
                 if triggered {
                     let pitch = LOW_NOTE + row as u8;
-                    self.voices.push(ActiveVoice { track: i, voice: t.voice, pitch, age: 0, length, gate,
+                    let length_steps = pattern.lengths[row][step].max(1).min((STEPS - step) as u8);
+                    let gate = (sp / RATE as f64 * (length_steps as f64 - 0.15)) as f32;
+                    let length = ((if t.voice.drum() { 0.32 } else { gate + 0.04 }) * RATE as f32) as usize;
+                    let vel = pattern.velocities[row][step];
+                    let velocity = if vel == 0 { 1.0 } else { vel as f32 / 127.0 };
+                    // Cap worst-case polyphony and steal oldest voices rather than allocate indefinitely.
+                    if self.voices.len() == self.voices.capacity() { self.voices.remove(0); }
+                    self.voices.push(ActiveVoice { track: i, voice: t.voice, pitch, age: 0, length, gate, velocity,
                         seed: 1 + (i * 193 + bar * 53 + step * 7 + pitch as usize) as u32 });
                 }
             }
@@ -320,7 +349,8 @@ impl LiveSequencer {
             let (l, r) = self.mix[v.track];
             // Advance even muted voices so unmuting cannot restart old notes.
             if l != 0.0 || r != 0.0 {
-                let x = hit(v.voice, v.pitch, v.age as f32 / RATE as f32, v.gate, &mut v.seed);
+                let x = hit(v.voice, v.pitch, v.age as f32 / RATE as f32, v.gate, &mut v.seed) * v.velocity;
+                self.peaks[v.track] = self.peaks[v.track].max((x * l).abs().max((x * r).abs()));
                 out[0] += x * l; out[1] += x * r;
             }
             v.age += 1;
@@ -373,5 +403,58 @@ mod live_tests {
         p.bpm = 240; s.update(p).unwrap();
         for _ in 0..6000 { s.next_frame().unwrap(); }
         assert!(s.step().unwrap() >= 1);
+    }
+}
+
+#[cfg(test)]
+mod hybrid_tests {
+    use super::*;
+    #[test]
+    fn legacy_projects_and_pattern_slots() {
+        let mut json = serde_json::to_value(Project::demo()).unwrap();
+        for key in ["preview", "session"] { json.as_object_mut().unwrap().remove(key); }
+        for t in json["tracks"].as_array_mut().unwrap() {
+            for k in ["extra","lengths","velocities","clip_patterns"] { t.as_object_mut().unwrap().remove(k); }
+        }
+        let p: Project = serde_json::from_value(json).unwrap();
+        assert!(p.validate().is_ok());
+        assert!(p.tracks[0].pattern(0).steps[0]);
+        assert!(!p.tracks[0].pattern(1).steps[0]);
+    }
+    #[test]
+    fn clip_move_and_pattern_render() {
+        let mut p = Project::default();
+        p.tracks[0].extra[0].steps[0] = true;
+        p.tracks[0].bars[0] = true; p.tracks[0].clip_patterns[0] = 1;
+        assert!(p.tracks[0].move_clip(0, 1));
+        assert!(!p.tracks[0].move_clip(0, 2));
+        assert_eq!(p.tracks[0].clip_patterns[1], 1);
+        let x = render(&p, Mode::Song).unwrap();
+        assert!(x[..RATE as usize * 4].iter().all(|&v| v == 0.0));
+        assert!(x[RATE as usize * 4..].iter().any(|v| v.abs() > 0.01));
+    }
+    #[test]
+    fn session_changes_quantize_to_bar() {
+        let mut p = Project::default();
+        p.session[0] = 1;
+        let mut e = LiveSequencer::new(p.clone(), Mode::Session, true).unwrap();
+        e.next_frame(); assert_eq!(e.session()[0], 1);
+        p.session[0] = 2; e.update(p).unwrap();
+        for _ in 1..RATE as usize * 2 { e.next_frame(); }
+        assert_eq!(e.session()[0], 1);
+        e.next_frame(); assert_eq!(e.session()[0], 2);
+    }
+    #[test]
+    fn note_length_and_velocity_affect_sound() {
+        let mut p = Project::default();
+        p.tracks[4].notes[0][0] = true;
+        let short = render(&p, Mode::Pattern).unwrap();
+        p.tracks[4].lengths[0][0] = 4;
+        let long = render(&p, Mode::Pattern).unwrap();
+        assert!(short[20000..30000].iter().all(|&x| x == 0.0));
+        assert!(long[20000..30000].iter().any(|x| x.abs() > 0.01));
+        p.tracks[4].velocities[0][0] = 15;
+        let quiet = render(&p, Mode::Pattern).unwrap();
+        assert!(quiet[1000].abs() < long[1000].abs());
     }
 }

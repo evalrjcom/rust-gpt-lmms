@@ -1,23 +1,17 @@
-# Development roadmap
+# Hybrid workstation roadmap
 
-## 0.2 – real-time engine
-- Implemented streaming sample clock, live mixer parameters, step scheduling, playhead and bounded undo/redo.
-- Remaining: profile callback performance and verify audio on real Windows/Linux hardware.
-- Add variable-length MIDI note events, velocity, quantization and non-destructive editing.
-- Add project dirty flag, crash recovery and atomic project saving.
-- Add MIDI keyboard input and MIDI file import/export.
+## 0.3 — implemented
+- FL Studio-inspired channel rack and pattern banks.
+- REAPER-inspired linear clip placement, drag movement and note editing.
+- Ableton-inspired session clips and scenes with bar-quantized launch.
+- LMMS-inspired procedural synths and percussion, triple oscillator and FM.
+- Dedicated mixer view and live peak display.
 
-## 0.3 – instruments and arrangement
-- Multiple named patterns, draggable song clips, track add/remove, duplicate and transpose.
-- WAV sample instrument with ADSR and filter controls; original drum kits and presets.
-- Chord detection, progression tools and on-screen keyboard.
-
-## 0.4 – production mixer
-- Channel strips, meters, buses, send effects, EQ, compressor, reverb and delay.
-- Parameter automation and individual stem export.
-- Audio clips, recording and editing.
-
-## Later
-- LMMS project import compatibility through a separately tested importer.
-- Evaluate VST3 and CLAP hosting with plugin scanning and process isolation.
-- Packaging, installer, accessibility and performance benchmarks.
+## Next
+- Expandable tracks/timeline, multi-bar patterns, cross-track clip movement and copy, snap/zoom and selection.
+- REAPER-inspired WAV clips, recording, non-destructive trim/fades, take lanes and stem export.
+- LMMS-inspired sample player, editable oscillator/ADSR/filter and SoundFont support.
+- FL Studio-inspired piano roll velocity lane, note edge resizing, chord tools, swing and automation.
+- Ableton-inspired follow actions, clip recording, audio warp and launch quantization choices.
+- Mixer buses, sends, EQ, delay, reverb, compressor; calibrated channel meters.
+- MIDI controller input and MIDI files, native project recovery, VST3/CLAP hosting after safety review, hardware testing and installers.

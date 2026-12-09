@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0 — hybrid workstation prerelease
+- Four reusable patterns per track, independent arrangement clips, same-track drag movement and pattern copy.
+- Session clip and scene launch/stop quantized to bar boundaries.
+- Channel mixer view, live peak indicators, gain/pan/mute/solo.
+- Variable note length, velocity and note-start dragging.
+- Triple oscillator and FM instruments; shared offline/streaming engine.
+- Four new regression tests and backwards-compatible project defaults.
+
 ## 0.2.0 — live playback prerelease
 - Added sample-clock streaming synthesis, live mixer/tempo/pattern updates, transport playhead and bounded undo/redo.
 - Added three streaming engine tests and release packaging for Windows and Linux.

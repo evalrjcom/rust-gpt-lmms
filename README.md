@@ -1,38 +1,18 @@
-# Rust GPT LMMS
+# Rust GPT LMMS — Hybrid Workstation
 
-An independent, original Rust + FLTK music workstation inspired by the LMMS pattern-oriented workflow. Version 0.2.0 is a functional prototype, not a port or a feature-complete LMMS replacement. No upstream LMMS source, assets, or trademarked branding are bundled.
+Independent Rust + FLTK music workstation combining pattern-based sequencing, linear clip arrangement, live session launching and a channel mixer. Inspired by LMMS, FL Studio, REAPER and Ableton Live; not affiliated with or a port of any of them.
 
 ## Quick start
+Download the latest successful prerelease from [Releases](https://github.com/evalrjcom/rust-gpt-lmms/releases). The demo opens automatically.
 
-1. Download the desktop artifact from a successful [GitHub Actions build](https://github.com/evalrjcom/rust-gpt-lmms/actions), extract it and run the executable.
-2. The app opens a built-in demo. Choose **Pattern** or **Song**, then **Play**.
-3. Click beat cells to toggle triggers. Click a track name to select it, and click piano-roll cells to add/remove notes on melodic tracks.
-4. Toggle song-editor cells to place each track's repeating pattern across eight bars.
-5. Select instrument, gain, pan, mute or solo for the selected track. Changes apply while playing. Tempo and new notes take effect at the next step; the playhead indicates playback position. Undo/Redo supports the last 64 edits.
-6. Save/load native .rgm JSON projects, or export the chosen mode as a 44.1 kHz stereo 16-bit WAV.
+- Arrange / Piano: choose pattern A–D, edit the channel rack and piano roll; select a track by name. Place a pattern on the song timeline with a click; drag an occupied clip to an empty bar in the same track. Right-click occupied clips to remove them.
+- Piano roll: set note length in sixteenth-note steps and velocity before creating notes. Drag a note's starting cell to move it. Right-click starting cell to erase. Notes cannot extend beyond the pattern. Copy to next replaces the next pattern on the selected track (undoable).
+- Pattern mode plays the selected pattern bank across tracks. Song mode plays individual placed clips. Session mode plays queued clips; choose Session in transport, enable Loop and Play, then use Session clips view to launch/stop individual clips or whole scenes. Launch requests apply on the next bar; stopping transport stops all sound.
+- Mixer: eight channels with live pre-master voice peak indicators, gain, pan, mute and solo. Master controls remain on top. Instruments include original percussion, four basic oscillators, triple oscillator and FM.
+- New/Open/Save use native .rgm JSON projects; old projects load as pattern A. Export WAV renders the chosen mode (one bar for pattern/session or full song). Undo/redo up to 64 edits.
 
-## Build from source
+## Build
+Install stable Rust, CMake and a C++ toolchain. On Linux install the system dependencies in the CI workflow. Run `cargo run --release`, `cargo test --no-default-features` and `cargo test`. Windows and Linux packages are created by GitHub Actions after both builds and core tests pass.
 
-Install stable Rust, CMake, and a C++ toolchain. On Windows use Visual Studio Build Tools with the Desktop Development with C++ workload. On Debian/Ubuntu install the system packages listed in .github/workflows/build.yml.
-
-    cargo run --release
-    cargo test --no-default-features
-    cargo test
-
-## Architecture
-
-- src/lib.rs: bounded, versioned project model, deterministic synthesis, pattern and arrangement renderer, equal-power stereo panning, solo/mute, WAV export, unit tests.
-- src/main.rs: FLTK desktop UI and Rodio playback; editing state stays on the UI thread, Rodio consumes a streaming sample-clock sequencer with block-boundary live updates.
-- .github/workflows/build.yml: core tests and Windows/Linux desktop builds with downloadable artifacts.
-
-## Implemented scope
-
-Live playback, live mixer changes, a transport playhead, bounded undo/redo, and automated prerelease packaging.
-
-Eight instrument tracks, four synthesized percussion voices (kick, snare, hat, clap), four melodic oscillators (sine, triangle, saw, square), 16-step sequencer, 24-pitch polyphonic grid, eight-bar pattern arrangement, per-track gain/pan/mute/solo, master gain, BPM, pattern/song loop and pause/resume, demo, project persistence, and WAV export.
-
-## Known limitations and next milestones
-
-Playback streams synthesized samples; edits update at short block boundaries, tempo and note triggers at step boundaries. Very dense polyphony can tax slow audio devices. Loop and mode changes require restarting playback. Offline export still renders synchronously and may take time. Notes are fixed sixteenth-note cells, not draggable variable-length events. Each track has one reusable pattern; no audio recording, MIDI I/O/import, LMMS file compatibility, sample import, automation, plugin hosting, effects, or advanced mixer routing yet. New/Open/Demo replace the current project without an unsaved-change prompt. Windows/Linux GUI and audio device behavior must be validated on actual machines. The Linux executable depends on system libraries. This is original source; dependencies retain their own licenses.
-
-See ROADMAP.md for planned development.
+## Scope and limitations
+Eight tracks, four one-bar patterns per track, eight-bar arrangement, 24 pitches and sixteenth-note resolution. The triple oscillator and FM are fixed timbres rather than full editable instrument panels. Meters display peak individual voice contribution, not calibrated channel-summed RMS. Clip moves are within one track, no cross-track routing or drag-copy yet. Session launch is bar-quantized; transport mode/loop changes require restarting playback. WAV export is synchronous, no audio clips/recording, sample import, MIDI hardware, time-stretching, automation, plugin hosting or compatibility with other DAW projects yet. No hardware audio validation is claimed. New/Open replace unsaved changes without a confirmation dialog. See ROADMAP.md.

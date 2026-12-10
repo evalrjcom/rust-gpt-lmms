@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0-rc.1 — release candidate
+- Scrollable resizable desktop viewport, unsaved-change confirmation and local 60-second recovery snapshots.
+- Validated immutable playback updates; no project-wide validation on the audio callback.
+- Bounded LMMS integer parsing and an extreme-input regression test.
+- Automated Linux virtual-display startup and nine-view smoke test.
+- This is a candidate, not stable 1.0; native plugins, hardware testing and remaining release gates are tracked in ROADMAP.md.
+
 ## 0.9.0 — expanded arrangement and interchange
 - 16 tracks, 16 patterns, 72 pitches and paged editors, track names.
 - Migration of old tracks, pattern banks and pitch matrices.

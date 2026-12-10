@@ -335,6 +335,15 @@ struct ActiveVoice {
     gate: f32, seed: u32, velocity: f32, synth: media::SynthSettings,
 }
 struct ActiveClip{track:usize,slot:usize,pitch:u8,pos:f64,speed:f64,velocity:f32,clip:media::AudioClip}
+/// An immutable project validated on the control thread, not the audio callback.
+#[derive(Clone)]
+pub struct ProjectSnapshot(std::sync::Arc<Project>);
+impl ProjectSnapshot {
+    pub fn new(project: Project) -> Result<Self,String> {
+        project.validate()?; Ok(Self(std::sync::Arc::new(project)))
+    }
+    pub fn project(&self)->&Project { &self.0 }
+}
 pub struct LiveSequencer {
     project: std::sync::Arc<Project>,
     mode: Mode,
@@ -380,6 +389,8 @@ impl LiveSequencer {
     pub(crate) fn update_shared(&mut self,project:std::sync::Arc<Project>){self.project=project;self.refresh_mix();
     }
     pub fn apply_snapshot(&mut self,project:std::sync::Arc<Project>)->Result<(),String>{project.validate()?;self.update_shared(project);Ok(())}
+    pub fn apply_validated_snapshot(&mut self,project:ProjectSnapshot){self.update_shared(project.0);}
+    pub fn from_snapshot(project:ProjectSnapshot,mode:Mode,looping:bool)->Result<Self,String>{Self::from_shared(project.0,mode,looping)}
     pub fn step(&self) -> Option<usize> { self.playing_step }
     pub fn session(&self) -> [u8; TRACKS] { self.session }
     pub fn take_peaks(&mut self) -> [f32; TRACKS] { std::mem::take(&mut self.peaks) }

@@ -2,7 +2,7 @@
 use fltk::{app, button::{Button, CheckButton}, dialog, draw, enums::{Align, Color, Event, Font, FrameType}, frame::Frame, menu::Choice, prelude::*, valuator::{HorValueSlider, ValueInput}, window::Window};
 mod devices;
 use rodio::{buffer::SamplesBuffer, OutputStream, OutputStreamHandle, Sink, Source};
-use rust_gpt_lmms::{Project, Voice, Mode, TRACKS, PAGE_TRACKS, STEPS, BARS, PAGE_BARS, PATTERNS, PAGE_PATTERNS, PITCHES, PAGE_PITCHES, LOW_NOTE, RATE, LiveSequencer, export_wav, media::{AudioClip, export_stems, AUDIO_SLOTS}};
+use rust_gpt_lmms::{Project, ProjectSnapshot, Voice, Mode, TRACKS, PAGE_TRACKS, STEPS, BARS, PAGE_BARS, PATTERNS, PAGE_PATTERNS, PITCHES, PAGE_PITCHES, LOW_NOTE, RATE, LiveSequencer, export_wav, media::{AudioClip, export_stems, AUDIO_SLOTS}};
 use std::{collections::HashMap, cell::RefCell, rc::Rc, path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}, time::Duration};
 
 const BG: u32 = 0x171c25;
@@ -18,13 +18,13 @@ fn text(s: &str,x: i32,y: i32,w: i32,h: i32,col: u32) {
     draw::draw_text2(s,x,y,w,h,Align::Left | Align::Inside);
 }
 #[derive(Clone, Copy)]
-enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8), Page(usize), Swing(f32), Metronome(bool), Auto(bool,usize,Option<f32>), ResizeNote(usize,usize,usize), AudioSlot(usize), Warp(usize), Fx(usize,f32), Bus(u8), MixerFx(usize,f32), SfLoad, SfRemove, SfPreset(usize), SfPage(i32), TrackPage(usize), PitchPage(usize), ImportSongMidi, ImportLmms, RenameTrack }
+enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8), Page(usize), Swing(f32), Metronome(bool), Auto(bool,usize,Option<f32>), ResizeNote(usize,usize,usize), AudioSlot(usize), Warp(usize), Fx(usize,f32), Bus(u8), MixerFx(usize,f32), SfLoad, SfRemove, SfPreset(usize), SfPage(i32), TrackPage(usize), PitchPage(usize), ImportSongMidi, ImportLmms, RenameTrack, Autosave, Quit, Smoke(usize) }
 struct State {
     p: Project, selected: usize, playhead: Arc<AtomicUsize>,
     undo: Vec<Project>, redo: Vec<Project>,
     view: usize, note_length: u8, velocity: u8, midi_record: bool, key:usize, recording:bool, page:usize, audio_slot:usize, sf_page:usize, track_page:usize,pitch_page:usize, drag_ghost:Option<(usize,usize,usize)>, meters: Arc<[AtomicUsize; TRACKS]>, active: Arc<[AtomicUsize; TRACKS]>,
 }
-type SharedProject = Arc<Mutex<(u64, Arc<Project>)>>;
+type SharedProject = Arc<Mutex<(u64, ProjectSnapshot)>>;
 struct LiveSource {
     engine: LiveSequencer, shared: SharedProject, revision: u64,
     phase: usize, right: f32, frames: usize, position: Arc<AtomicUsize>,
@@ -37,7 +37,7 @@ impl Iterator for LiveSource {
         if self.frames % 128 == 0 {
             // Audio callback never waits for the UI mutex.
             if let Ok(p) = self.shared.try_lock() {
-                if p.0 != self.revision && self.engine.apply_snapshot(p.1.clone()).is_ok() { self.revision = p.0; }
+                if p.0 != self.revision { self.engine.apply_validated_snapshot(p.1.clone()); self.revision = p.0; }
             }
         }
         let Some([left, right]) = self.engine.next_frame() else {
@@ -77,7 +77,7 @@ impl Audio {
     }
     fn play(&mut self, shared: SharedProject, mode: Mode, looping: bool, meters: Arc<[AtomicUsize; TRACKS]>, active: Arc<[AtomicUsize; TRACKS]>) -> Result<Arc<AtomicUsize>,String> {
         let (revision, project) = shared.lock().map_err(|_| "Project lock poisoned".to_string())?.clone();
-        let engine = LiveSequencer::from_shared(project, mode, looping)?;
+        let engine = LiveSequencer::from_snapshot(project, mode, looping)?;
         self.stop();
         let sink = Sink::try_new(&self.handle).map_err(|e| e.to_string())?;
         let position = Arc::new(AtomicUsize::new(0));
@@ -101,17 +101,39 @@ fn button(x:i32,y:i32,w:i32,label:&str,s:app::Sender<Msg>,m:Msg) -> Button {
 fn frame(x:i32,y:i32,w:i32,h:i32,label:&str) -> Frame {
     let mut f = Frame::new(x,y,w,h,label); f.set_label_color(c(TEXT)); f
 }
+fn recovery_path()->Option<PathBuf>{dirs::data_local_dir().map(|p|p.join("rust-gpt-lmms").join("recovery.rgm"))}
+fn remove_recovery(path:Option<&std::path::Path>){if let Some(p)=path{if let Err(e)=std::fs::remove_file(p){if e.kind()!=std::io::ErrorKind::NotFound{eprintln!("Recovery cleanup: {e}");}}}}
+fn save_dialog(p:&Project)->Result<bool,String>{if let Some(path)=file(true,"*.rgm"){p.save(&with_ext(path,"rgm"))?;Ok(true)}else{Ok(false)}}
+fn confirm_replace(p:&Project,unsaved:bool,recording:bool)->bool{
+    if recording {dialog::alert_default("Stop the microphone recording before closing or replacing this project.");return false;}
+    if !unsaved{return true;}
+    match dialog::choice2_default("This project has unsaved edits.","Cancel","Discard","Save"){
+        Some(1)=>true, Some(2)=>match save_dialog(p){Ok(v)=>v,Err(e)=>{dialog::alert_default(&format!("Save failed: {e}"));false}},_=>false
+    }
+}
 fn main() {
     let application = app::App::default().with_scheme(app::Scheme::Gtk);
     app::background(23,28,37); app::foreground(228,235,244); app::background2(35,43,56);
     let (s,r) = app::channel::<Msg>();
-    let state = Rc::new(RefCell::new(State { p: Project::demo(), selected: 0, playhead: Arc::new(AtomicUsize::new(0)), undo: Vec::new(), redo: Vec::new(), view: 0, note_length: 1, velocity: 100, midi_record:false,key:0,recording:false,page:0,audio_slot:0,sf_page:0,track_page:0,pitch_page:1,drag_ghost:None, meters: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))), active: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))) }));
-    let shared = Arc::new(Mutex::new((0_u64, Arc::new(Project::demo()))));
-    let mut audio = Audio::new().ok();
+    let smoke=std::env::args().any(|a|a=="--smoke-test");
+    let recovery=if smoke{None}else{recovery_path()};
+    let mut unsaved=false;
+    let mut initial=Project::demo();
+    if let Some(p)=recovery.as_deref().filter(|p|p.is_file()){
+        match dialog::choice2_default("An automatic recovery snapshot was found.","Keep for later","Discard","Recover"){
+            Some(1)=>remove_recovery(Some(p)),Some(2)=>match Project::load(p){Ok(v)=>{initial=v;unsaved=true;},Err(e)=>dialog::alert_default(&format!("Recovery could not load: {e}"))},_=>{}
+        }
+    }
+    let initial_snapshot=ProjectSnapshot::new(initial.clone()).expect("valid initial project");
+    let state = Rc::new(RefCell::new(State { p: initial, selected: 0, playhead: Arc::new(AtomicUsize::new(0)), undo: Vec::new(), redo: Vec::new(), view: 0, note_length: 1, velocity: 100, midi_record:false,key:0,recording:false,page:0,audio_slot:0,sf_page:0,track_page:0,pitch_page:1,drag_ghost:None, meters: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))), active: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))) }));
+    let shared = Arc::new(Mutex::new((0_u64, initial_snapshot)));
+    let mut audio = if smoke{None}else{Audio::new().ok()};
     let mut capture:Option<(usize,usize,devices::Capture)>=None;
     let mut midi_input:Option<midir::MidiInputConnection<()>>=None;
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — Hybrid Workstation 0.9");
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC1");
     win.set_color(c(BG));
+    let mut viewport=fltk::group::Scroll::new(0,0,1120,768,"");
+    viewport.set_type(fltk::group::ScrollType::Both);
     let _new = button(12,12,62,"New",s,Msg::New);
     let _demo = button(80,12,68,"Demo",s,Msg::Demo);
     let _open = button(154,12,64,"Open",s,Msg::Open);
@@ -446,7 +468,10 @@ fn main() {
     let _redo=button(1034,678,70,"Redo",s,Msg::Redo);
     let mut status=frame(12,723,1096,27,""); status.set_align(Align::Left|Align::Inside);
     status.set_label(if audio.is_some() {"Ready • Demo loaded. Edit while playing; mixer changes apply live."} else {"No audio device detected. Editing and WAV export still work."});
-    win.end(); win.show();
+    viewport.end();win.resizable(&viewport);win.end();win.set_callback(move |_|s.send(Msg::Quit));win.show();
+    let mut saved_revision=None;
+    if !smoke{app::add_timeout3(60.0,move|h|{s.send(Msg::Autosave);app::repeat_timeout3(60.0,h);});}
+    if smoke{let mut n=0;app::add_timeout3(0.15,move|h|{s.send(Msg::Smoke(n));n+=1;if n<=9{app::repeat_timeout3(0.15,h);}});}
     let mut timed_editor=editor.clone();
     app::add_timeout3(0.05, move |handle| { timed_editor.redraw(); app::repeat_timeout3(0.05, handle); });
 
@@ -461,6 +486,10 @@ fn main() {
         while let Some(m)=r.recv() {
             let current_mode=match mode.value(){1=>Mode::Song,2=>Mode::Session,_=>Mode::Pattern};
             let mut st=state.borrow_mut();
+            if matches!(m,Msg::Quit|Msg::New|Msg::Demo|Msg::Open)&&!confirm_replace(&st.p,unsaved,st.recording){continue;}
+            if matches!(m,Msg::Quit){remove_recovery(recovery.as_deref());app::quit();return;}
+            if matches!(m,Msg::Autosave){if unsaved{if let (Some(path),Ok(p))=(recovery.as_deref(),shared.lock()){if saved_revision!=Some(p.0){let result=std::fs::create_dir_all(path.parent().unwrap()).map_err(|e|e.to_string()).and_then(|_|p.1.project().save(path));match result{Ok(())=>saved_revision=Some(p.0),Err(e)=>status.set_label(&format!("Recovery save failed: {e}"))}}}}continue;}
+            if let Msg::Smoke(n)=m{if n>=9{drop(st);app::quit();return;}st.view=n;st.track_page=n%2;st.pitch_page=n%3;drop(st);editor.redraw();continue;}
             let t=st.selected;
             let slot=st.p.preview as usize; let nl=st.note_length; let nv=st.velocity;let aslot=st.audio_slot;
             let mut dirty=false;
@@ -470,17 +499,16 @@ fn main() {
                     if let Some(a)=audio.as_mut() {a.stop();}
                     capture.take();st.recording=false;
                     st.p=if matches!(m,Msg::Demo) {Project::demo()} else {Project::default()};
-                    st.selected=0;st.track_page=0;st.page=0; st.playhead.store(0,Ordering::Relaxed); st.undo.clear(); st.redo.clear(); status.set_label("Project ready");
+                    st.selected=0;st.track_page=0;st.page=0; st.playhead.store(0,Ordering::Relaxed); st.undo.clear(); st.redo.clear(); unsaved=false;remove_recovery(recovery.as_deref());saved_revision=None;status.set_label("Project ready");
                 }
                 Msg::Open => if let Some(path)=file(false,"*.rgm") {
                     match Project::load(&path) {
-                        Ok(p)=>{ if let Some(a)=audio.as_mut(){a.stop();} capture.take();st.recording=false; st.p=p; st.selected=0;st.track_page=0;st.page=0; st.playhead.store(0,Ordering::Relaxed); st.undo.clear(); st.redo.clear(); status.set_label("Project loaded"); }
+                        Ok(p)=>{ if let Some(a)=audio.as_mut(){a.stop();} capture.take();st.recording=false; st.p=p; st.selected=0;st.track_page=0;st.page=0; st.playhead.store(0,Ordering::Relaxed); st.undo.clear(); st.redo.clear(); unsaved=false;remove_recovery(recovery.as_deref());saved_revision=None;status.set_label("Project loaded"); }
                         Err(e)=>status.set_label(&format!("Open failed: {e}")),
                     }
                 },
-                Msg::Save => if let Some(path)=file(true,"*.rgm") {
-                    status.set_label(&match st.p.save(&with_ext(path,"rgm")) {Ok(())=>"Project saved".into(),Err(e)=>format!("Save failed: {e}")});
-                },
+                Msg::Save => match save_dialog(&st.p){Ok(true)=>{unsaved=false;remove_recovery(recovery.as_deref());saved_revision=None;status.set_label("Project saved");},Ok(false)=>{},Err(e)=>status.set_label(&format!("Save failed: {e}"))},
+                Msg::Quit|Msg::Autosave|Msg::Smoke(_)=>unreachable!(),
                 Msg::Export => if let Some(path)=file(true,"*.wav") {
                     status.set_label(&match export_wav(&with_ext(path,"wav"),&st.p,current_mode) {Ok(())=>"Stereo WAV exported".into(),Err(e)=>format!("Export failed: {e}")});
                 },
@@ -569,8 +597,8 @@ fn main() {
                 Msg::MoveClip(i,a,b)=>{dirty=st.p.tracks[i].move_clip(a,b);st.selected=i;}
                 Msg::Note(n,k)=>{if !st.p.tracks[t].voice.drum(){let mut p=st.p.tracks[t].pattern(slot);p.notes[n][k]=!p.notes[n][k];p.lengths[n][k]=nl.min((STEPS-k) as u8);p.velocities[n][k]=nv;st.p.tracks[t].set_pattern(slot,p);dirty=true;}}
                 Msg::NoteDrag(n,k,to,step)=>{if !st.p.tracks[t].voice.drum(){let mut p=st.p.tracks[t].pattern(slot);if p.notes[n][k] && !p.notes[to][step] {p.notes[n][k]=false;p.notes[to][step]=true;p.lengths[to][step]=p.lengths[n][k].min((STEPS-step) as u8);p.velocities[to][step]=p.velocities[n][k];st.p.tracks[t].set_pattern(slot,p);dirty=true;}}}
-                Msg::Undo=>{if let Some(p)=st.undo.pop(){if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);st.redo.push(before.clone());st.p=p;status.set_label("Undo");}}
-                Msg::Redo=>{if let Some(p)=st.redo.pop(){if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);st.undo.push(before.clone());st.p=p;status.set_label("Redo");}}
+                Msg::Undo=>{if let Some(p)=st.undo.pop(){if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);st.redo.push(before.clone());st.p=p;unsaved=true;status.set_label("Undo");}}
+                Msg::Redo=>{if let Some(p)=st.redo.pop(){if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);st.undo.push(before.clone());st.p=p;unsaved=true;status.set_label("Redo");}}
                 Msg::Clear=>{st.p.tracks[t].set_pattern(slot,Default::default());dirty=true;}
             }
             if dirty {
@@ -578,14 +606,15 @@ fn main() {
             }
             if dirty {
                 if st.undo.len() >= 64 { st.undo.remove(0); }
-                st.undo.push(before); st.redo.clear();
+                st.undo.push(before); st.redo.clear();unsaved=true;
                 if !matches!(m,Msg::ImportSongMidi|Msg::ImportLmms|Msg::ImportMidi){status.set_label("Edited • Playback updates live; save to keep changes.");}
             }
             if dirty || matches!(m,Msg::Undo|Msg::Redo|Msg::New|Msg::Demo|Msg::Open) {
-                if let Ok(mut p)=shared.lock() {p.0=p.0.wrapping_add(1);p.1=Arc::new(st.p.clone());}
+                if let Ok(snapshot)=ProjectSnapshot::new(st.p.clone()){if let Ok(mut p)=shared.lock(){p.0=p.0.wrapping_add(1);p.1=snapshot;}}
             }
             refresh(&st,&mut selected,&mut voice,&mut gain,&mut pan,&mut mute,&mut solo,&mut bpm,&mut master);
             pattern.set_value(st.p.preview as i32);page.set_value(st.page as i32);track_page.set_value(st.track_page as i32);pitch_page.set_value(st.pitch_page as i32);swing.set_value(st.p.swing as f64);metro.set_value(st.p.metronome);
+            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC1 *"}else{"Rust GPT LMMS — 1.0 RC1"});
             drop(st); editor.redraw();
         }
     }

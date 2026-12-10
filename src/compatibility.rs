@@ -43,11 +43,11 @@ pub fn import_xml(xml:&str)->Result<(Project,Report),String>{
         for pat in track.children().filter(|n|n.has_tag_name("pattern")){
             if int(pat,"muted",0)!=0{continue;}let base=int(pat,"pos",0).max(0);
             for note in pat.children().filter(|n|n.has_tag_name("note")){
-                let key=int(note,"key",-128)+12;let len=int(note,"len",12);let s=((base.saturating_add(int(note,"pos",0).max(0))+6)/12)as usize;
+                let key=int(note,"key",-128).saturating_add(12);let len=int(note,"len",12);let s=((base.saturating_add(int(note,"pos",0).max(0)).saturating_add(6))/12)as usize;
                 if s>=BARS*STEPS||key<LOW_NOTE as i64||key>=(LOW_NOTE as usize+PITCHES)as i64{report.skipped+=1;continue;}
                 if t.voice.drum(){bars[s/STEPS].steps[s%STEPS]=true;report.notes+=1;continue;}
                 if len<=0{report.skipped+=1;continue;}
-                let end=s.saturating_add(((len+6)/12).max(1)as usize).min(BARS*STEPS);let row=key as usize-LOW_NOTE as usize;let mut at=s;
+                let end=s.saturating_add((len.saturating_add(6)/12).max(1)as usize).min(BARS*STEPS);let row=key as usize-LOW_NOTE as usize;let mut at=s;
                 while at<end{let b=at/STEPS;let step=at%STEPS;let n=(end-at).min(STEPS-step);bars[b].notes[row][step]=true;bars[b].lengths[row][step]=n as u8;bars[b].velocities[row][step]=(float(note,"vol",100.)*1.27).round().clamp(1.,127.)as u8;at+=n;}
                 report.notes+=1;
             }
@@ -63,3 +63,6 @@ const XML:&str=r#"<?xml version="1.0"?><!DOCTYPE lmms-project><lmms-project><hea
 #[test]fn compressed_roundtrip(){use std::io::Write;let mut enc=flate2::write::ZlibEncoder::new(Vec::new(),flate2::Compression::default());enc.write_all(XML.as_bytes()).unwrap();let mut data=(XML.len()as u32).to_be_bytes().to_vec();data.extend(enc.finish().unwrap());let d=tempfile::tempdir().unwrap();let path=d.path().join("test.mmpz");std::fs::write(&path,data).unwrap();assert_eq!(import_lmms(&path).unwrap().1.notes,1);}
 #[test]fn rejects_external_xml(){assert!(import_xml("<!DOCTYPE x SYSTEM 'file:///etc/passwd'><x/>").is_err());}
 }
+
+#[cfg(test)]
+#[test] fn extreme_note_numbers_do_not_panic(){let xml=r#"<lmms-project><song><trackcontainer><track type="0"><instrumenttrack/><pattern pos="9223372036854775807"><note key="9223372036854775807" pos="9223372036854775807" len="9223372036854775807"/></pattern><pattern pos="0"><note key="48" len="9223372036854775807"/></pattern></track></trackcontainer></song></lmms-project>"#;let(_,r)=import_xml(xml).unwrap();assert_eq!(r.notes,1);assert!(r.skipped>=1);}

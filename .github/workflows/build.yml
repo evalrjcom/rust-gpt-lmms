@@ -34,10 +34,13 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build pkg-config libasound2-dev libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev libxrender-dev libxfixes-dev libpango1.0-dev libgl1-mesa-dev libglu1-mesa-dev
+          sudo apt-get install -y cmake ninja-build pkg-config libasound2-dev libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev libxrender-dev libxfixes-dev libpango1.0-dev libgl1-mesa-dev libglu1-mesa-dev xvfb xauth
       - run: cmake --version
       - run: cargo test
       - run: cargo build --release
+      - name: Linux GUI smoke test (all nine editors)
+        if: runner.os == 'Linux'
+        run: timeout 30s xvfb-run -a target/release/rust-gpt-lmms --smoke-test
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh

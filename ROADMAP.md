@@ -31,3 +31,13 @@
 - Ableton-inspired follow actions, clip recording, audio warp and launch quantization choices.
 - Mixer buses, sends, EQ, delay, reverb, compressor; calibrated channel meters.
 - Multiport MIDI, synchronized recording/monitoring, native project recovery, VST3/CLAP hosting after safety review, hardware testing and installers.
+
+## Stable 1.0 release gates (RC1)
+- [x] Core hybrid sequencing, arrangement, session, audio, MIDI, instruments and built-in mixer.
+- [x] Partial LMMS project import, expanded grid and backward migration.
+- [x] Recovery, close confirmation, scrollable viewport and callback snapshot validation implementation.
+- [ ] Candidate core and both desktop CI builds; Linux GUI smoke test; verify saved/recovered project round-trip and interactive playback.
+- [ ] Native CLAP and VST3 host with verified lifecycle, processing, state, bypass and user-selected scanning; no automatic execution of project-supplied plugin paths.
+- [ ] Hardware audio/MIDI input/output, recording alignment and monitoring, actual latency and stress verification on Windows/Linux.
+- [ ] Reliable packaging, documentation and signed/checksummed release, no critical known regressions.
+Do not label a release stable v1.0.0 just by changing the version number. Publish candidate releases until the gates are satisfied; document any explicitly agreed scope change.

@@ -17,6 +17,9 @@
 ## 0.7 implemented
 - Multi-clip waveform arrangement, four audio slots per channel, pitched sampler layers and offline WSOLA stretching.
 
+## 0.8 implemented
+- SF2 bank/preset browsing and embedded SoundFont synthesis; built-in EQ, compressor, reverb sends, two buses, master dynamics.
+
 ## Next
 - Expandable tracks/timeline, multi-bar patterns, cross-track clip movement and copy, snap/zoom and selection.
 - REAPER-inspired WAV clips, recording, non-destructive trim/fades, take lanes and stem export.

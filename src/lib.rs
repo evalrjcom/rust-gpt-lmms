@@ -4,6 +4,8 @@ use std::{f32::consts::TAU, path::Path};
 pub mod media;
 pub mod midi;
 pub mod compose;
+pub mod fx;
+pub mod soundfont;
 
 pub const TRACKS: usize = 8;
 pub const STEPS: usize = 16;
@@ -68,6 +70,8 @@ pub struct Track {
     #[serde(default)] pub audio: Option<media::AudioClip>,
     #[serde(default)] pub audio_extra:[Option<media::AudioClip>;media::AUDIO_SLOTS-1],
     #[serde(default)] pub synth: media::SynthSettings,
+    #[serde(default)] pub fx:fx::ChannelFx,
+    #[serde(default)] pub sf:Option<soundfont::Instrument>,
     pub gain: f32,
     pub pan: f32,
     pub mute: bool,
@@ -76,7 +80,7 @@ pub struct Track {
 impl Track {
     fn new(voice: Voice) -> Self {
         Self { voice, steps: [false; STEPS], notes: [[false; STEPS]; PITCHES],
-            bars: [false; BARS], extra: std::array::from_fn(|_| Pattern::default()), lengths: [[0; STEPS]; PITCHES], velocities: [[0; STEPS]; PITCHES], clip_patterns: [0; BARS], gain_auto:[None;BARS],pan_auto:[None;BARS], audio: None,audio_extra:std::array::from_fn(|_|None), synth: Default::default(), gain: 0.55, pan: 0.0, mute: false, solo: false }
+            bars: [false; BARS], extra: std::array::from_fn(|_| Pattern::default()), lengths: [[0; STEPS]; PITCHES], velocities: [[0; STEPS]; PITCHES], clip_patterns: [0; BARS], gain_auto:[None;BARS],pan_auto:[None;BARS], audio: None,audio_extra:std::array::from_fn(|_|None), synth: Default::default(),fx:Default::default(),sf:None, gain: 0.55, pan: 0.0, mute: false, solo: false }
     }
     pub fn clip(&self,slot:usize)->Option<&media::AudioClip>{if slot==0{self.audio.as_ref()}else{self.audio_extra.get(slot-1).and_then(|x|x.as_ref())}}
     pub fn clip_mut(&mut self,slot:usize)->Option<&mut media::AudioClip>{if slot==0{self.audio.as_mut()}else{self.audio_extra.get_mut(slot-1).and_then(|x|x.as_mut())}}
@@ -106,12 +110,13 @@ pub struct Project {
     #[serde(default)] pub preview: u8,
     #[serde(default)] pub swing:f32,
     #[serde(default)] pub metronome:bool,
+    #[serde(default)] pub mixer:fx::MixerFx,
     // 0 = stopped; 1..=PATTERNS = requested clip. Latched by the engine on bar boundaries.
     #[serde(default)] pub session: [u8; TRACKS],
 }
 impl Default for Project {
     fn default() -> Self {
-        Self { version: 1, bpm: 120, master: 0.75, preview: 0, swing:0.,metronome:false, session: [0; TRACKS],
+        Self { version: 1, bpm: 120, master: 0.75, preview: 0, swing:0.,metronome:false,mixer:Default::default(), session: [0; TRACKS],
             tracks: std::array::from_fn(|i| Track::new(Voice::ALL[i])) }
     }
 }
@@ -148,7 +153,7 @@ impl Project {
         if !self.swing.is_finite()||!(0.0..=0.45).contains(&self.swing){return Err("Invalid swing".into());}
         if self.preview as usize >= PATTERNS || self.session.iter().any(|&v| v as usize > PATTERNS) { return Err("Invalid pattern selection".into()); }
         for t in &self.tracks {
-            t.synth.validate()?;
+            t.synth.validate()?;t.fx.validate()?;if let Some(sf)=&t.sf{sf.validate()?;}
             if t.gain_auto.iter().flatten().any(|v|!v.is_finite()||!(0.0..=1.0).contains(v))||t.pan_auto.iter().flatten().any(|v|!v.is_finite()||!(-1.0..=1.0).contains(v)){return Err("Invalid automation point".into());}
             for (_,a) in t.clips(){a.validate()?;}
             if t.clip_patterns.iter().any(|&v| v as usize >= PATTERNS)
@@ -160,6 +165,8 @@ impl Project {
                 return Err("Invalid mixer values".into());
             }
         }
+        self.mixer.validate()?;
+        if self.tracks.iter().filter_map(|t|t.sf.as_ref()).map(|s|s.bytes.len()).sum::<usize>()>soundfont::MAX_SF_BYTES{return Err("Embedded SoundFont pool exceeds 64 MiB".into());}
         if self.tracks.iter().flat_map(|t|t.clips()).map(|(_,a)|a.stored_frames()).sum::<usize>()>media::MAX_AUDIO_FRAMES*TRACKS{return Err("Project audio pool exceeds 240 seconds of stereo PCM".into());}
         Ok(())
     }
@@ -178,7 +185,8 @@ impl Project {
         if file.metadata().map_err(|e| e.to_string())?.len() > 160 * 1024 * 1024 {
             return Err("Project exceeds 160 MiB".into());
         }
-        let p: Self = serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
+        let mut p: Self = serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
+        for t in &mut p.tracks{if let Some(s)=&mut t.sf{s.hydrate()?;}}
         p.validate()?;
         Ok(p)
     }
@@ -319,13 +327,17 @@ pub struct LiveSequencer {
     delay_pos: usize,
     click_age:usize,
     click_accent:bool,
+    rack:fx::Rack,
+    soundfonts:[Option<soundfont::Playback>;TRACKS],
 }
 impl LiveSequencer {
     pub fn new(project: Project, mode: Mode, looping: bool) -> Result<Self, String> {
         project.validate()?;
+        let mut soundfonts=std::array::from_fn(|_|None);
+        for (i,t) in project.tracks.iter().enumerate(){if let Some(inst)=&t.sf{soundfonts[i]=Some(soundfont::Playback::new(inst)?);}}
         let mut s = Self { project, mode, looping, next_step: 0, playing_step: None,
             remaining: 0, boundary: 0.0, frame: 0, voices: Vec::with_capacity(TRACKS * PITCHES * 6),
-            mix: [(0.0, 0.0); TRACKS], session: [0; TRACKS], peaks: [0.0; TRACKS], audio_voices:Vec::with_capacity(128), filters: [[0.0; 2]; TRACKS], delay: vec![[0.0;2]; (RATE as usize * 3 / 10) * TRACKS], delay_pos: 0,click_age:usize::MAX,click_accent:false };
+            mix: [(0.0, 0.0); TRACKS], session: [0; TRACKS], peaks: [0.0; TRACKS], audio_voices:Vec::with_capacity(128), filters: [[0.0; 2]; TRACKS], delay: vec![[0.0;2]; (RATE as usize * 3 / 10) * TRACKS], delay_pos: 0,click_age:usize::MAX,click_accent:false,rack:fx::Rack::new(),soundfonts };
         s.refresh_mix();
         Ok(s)
     }
@@ -341,6 +353,7 @@ impl LiveSequencer {
     fn refresh_mix(&mut self) {
         let solo = self.project.tracks.iter().any(|t| t.solo && !t.mute);
         for (i, t) in self.project.tracks.iter().enumerate() {
+            self.rack.configure(i,t.fx);
             let at=self.playing_step.unwrap_or(0)as f32/STEPS as f32;
             let (gain,pan)=if matches!(self.mode,Mode::Song){(automation(&t.gain_auto,at,t.gain),automation(&t.pan_auto,at,t.pan))}else{(t.gain,t.pan)};
             let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
@@ -390,6 +403,7 @@ impl LiveSequencer {
                     for (slot,a) in t.clips().filter(|(_,a)|a.sampler){self.audio_voices.retain(|v|v.track!=i||v.slot!=slot||v.pitch!=pitch);if self.audio_voices.len()==self.audio_voices.capacity(){self.audio_voices.remove(0);}self.audio_voices.push(ActiveClip{track:i,slot,pitch,pos:0.,speed:2.0_f64.powf(row as f64/12.),velocity,clip:a.clone()});}
                 }
                 if triggered && !has_sampler {
+                    if let Some(sf)=self.soundfonts[i].as_mut(){let length=pattern.lengths[row][step].max(1).min((STEPS-step)as u8);let velocity=pattern.velocities[row][step];sf.note(row,if velocity==0{100}else{velocity},self.frame+(sp*(length as f64-0.15))as usize);continue;}
                     let pitch = LOW_NOTE + row as u8;
                     let length_steps = pattern.lengths[row][step].max(1).min((STEPS - step) as u8);
                     let gate = (sp / RATE as f64 * (length_steps as f64 - 0.15)) as f32;
@@ -417,7 +431,11 @@ impl LiveSequencer {
         self.voices.retain(|v| v.age < v.length);
         for v in &mut self.audio_voices{if let Some(x)=v.clip.sample_at(v.pos){channels[v.track][0]+=x[0]*v.velocity;channels[v.track][1]+=x[1]*v.velocity;}v.pos+=v.speed;}
         self.audio_voices.retain(|v|v.pos<v.clip.frames()as f64);
+        let mut buses=[[0.;2];2];let mut send=[0.;2];
         for i in 0..TRACKS {
+            if let Some(sf)=self.soundfonts[i].as_mut(){let x=sf.frame(self.frame);channels[i][0]+=x[0];channels[i][1]+=x[1];}
+            let channel_fx=self.project.tracks[i].fx;
+            channels[i]=self.rack.channel(i,channels[i],channel_fx);
             let settings = self.project.tracks[i].synth;
             let (l, r) = self.mix[i];
             let d = self.delay_pos * TRACKS + i;
@@ -428,9 +446,12 @@ impl LiveSequencer {
                 let input = self.filters[i][ch] * gain;
                 self.delay[d][ch] = if gain==0.0 {0.0} else {input + delayed[ch] * settings.delay * 0.5};
                 let value = if gain == 0.0 {0.0} else {input + delayed[ch] * settings.delay * 0.55};
-                self.peaks[i] = self.peaks[i].max(value.abs()); out[ch] += value;
+                self.peaks[i] = self.peaks[i].max(value.abs());
+                if channel_fx.bus==0{out[ch]+=value;}else{buses[channel_fx.bus as usize-1][ch]+=value;}
+                send[ch]+=value*channel_fx.reverb_send;
             }
         }
+        out=self.rack.mix(out,buses,send,self.project.mixer);
         self.delay_pos = (self.delay_pos + 1) % (self.delay.len()/TRACKS);
         if self.click_age < (RATE as usize/30) {
             if self.project.metronome {let t=self.click_age as f32/RATE as f32;let hz=if self.click_accent{1800.}else{1200.};let click=(TAU*hz*t).sin()*(-t*130.).exp()*0.18;out[0]+=click;out[1]+=click;}

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.0 — SoundFont and mixer FX
+- RustySynth SF2 playback, bank/program browser, embedded SF2 media, note scheduling and audition.
+- Channel bass/treble EQ, compression, reverb send; two group buses and master dynamics.
+- Preallocated effect state and bounded SoundFont pool.
+- Three new DSP and malformed-SF2 tests.
+
+
 ## 0.7.0 — multiclip audio and offline warp
 - Four independent audio slots per channel, layered waveforms, overlapping arrangement playback.
 - Pitch-shifted polyphonic sample triggering.

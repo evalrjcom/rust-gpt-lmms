@@ -18,11 +18,11 @@ fn text(s: &str,x: i32,y: i32,w: i32,h: i32,col: u32) {
     draw::draw_text2(s,x,y,w,h,Align::Left | Align::Inside);
 }
 #[derive(Clone, Copy)]
-enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8), Page(usize), Swing(f32), Metronome(bool), Auto(bool,usize,Option<f32>), ResizeNote(usize,usize,usize), AudioSlot(usize), Warp(usize) }
+enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8), Page(usize), Swing(f32), Metronome(bool), Auto(bool,usize,Option<f32>), ResizeNote(usize,usize,usize), AudioSlot(usize), Warp(usize), Fx(usize,f32), Bus(u8), MixerFx(usize,f32), SfLoad, SfRemove, SfPreset(usize), SfPage(i32) }
 struct State {
     p: Project, selected: usize, playhead: Arc<AtomicUsize>,
     undo: Vec<Project>, redo: Vec<Project>,
-    view: usize, note_length: u8, velocity: u8, midi_record: bool, key:usize, recording:bool, page:usize, audio_slot:usize, drag_ghost:Option<(usize,usize,usize)>, meters: Arc<[AtomicUsize; TRACKS]>, active: Arc<[AtomicUsize; TRACKS]>,
+    view: usize, note_length: u8, velocity: u8, midi_record: bool, key:usize, recording:bool, page:usize, audio_slot:usize, sf_page:usize, drag_ghost:Option<(usize,usize,usize)>, meters: Arc<[AtomicUsize; TRACKS]>, active: Arc<[AtomicUsize; TRACKS]>,
 }
 type SharedProject = Arc<Mutex<(u64, Project)>>;
 struct LiveSource {
@@ -72,7 +72,8 @@ impl Audio {
         if velocity==0{return Ok(());}if self.notes.len()>=24 {if let Some(k)=self.notes.keys().next().copied(){if let Some(s)=self.notes.remove(&k){s.stop();}}}
         let s=Sink::try_new(&self.handle).map_err(|e|e.to_string())?;
         s.set_speed(self.bend);s.set_volume(1.-self.modulation*0.25);
-        s.append(SamplesBuffer::new(2,RATE,rust_gpt_lmms::audition(t.voice,pitch,velocity,t.synth)));self.notes.insert(pitch,s);Ok(())
+        let samples=if let Some(sf)=&t.sf{sf.audition(pitch,velocity)?}else{rust_gpt_lmms::audition(t.voice,pitch,velocity,t.synth)};
+        s.append(SamplesBuffer::new(2,RATE,samples));self.notes.insert(pitch,s);Ok(())
     }
     fn play(&mut self, shared: SharedProject, mode: Mode, looping: bool, meters: Arc<[AtomicUsize; TRACKS]>, active: Arc<[AtomicUsize; TRACKS]>) -> Result<Arc<AtomicUsize>,String> {
         let (revision, project) = shared.lock().map_err(|_| "Project lock poisoned".to_string())?.clone();
@@ -104,12 +105,12 @@ fn main() {
     let application = app::App::default().with_scheme(app::Scheme::Gtk);
     app::background(23,28,37); app::foreground(228,235,244); app::background2(35,43,56);
     let (s,r) = app::channel::<Msg>();
-    let state = Rc::new(RefCell::new(State { p: Project::demo(), selected: 0, playhead: Arc::new(AtomicUsize::new(0)), undo: Vec::new(), redo: Vec::new(), view: 0, note_length: 1, velocity: 100, midi_record:false,key:0,recording:false,page:0,audio_slot:0,drag_ghost:None, meters: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))), active: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))) }));
+    let state = Rc::new(RefCell::new(State { p: Project::demo(), selected: 0, playhead: Arc::new(AtomicUsize::new(0)), undo: Vec::new(), redo: Vec::new(), view: 0, note_length: 1, velocity: 100, midi_record:false,key:0,recording:false,page:0,audio_slot:0,sf_page:0,drag_ghost:None, meters: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))), active: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))) }));
     let shared = Arc::new(Mutex::new((0_u64, Project::demo())));
     let mut audio = Audio::new().ok();
     let mut capture:Option<(usize,usize,devices::Capture)>=None;
     let mut midi_input:Option<midir::MidiInputConnection<()>>=None;
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — Hybrid Workstation 0.7");
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — Hybrid Workstation 0.8");
     win.set_color(c(BG));
     let _new = button(12,12,62,"New",s,Msg::New);
     let _demo = button(80,12,68,"Demo",s,Msg::Demo);
@@ -129,7 +130,7 @@ fn main() {
     let mut master = HorValueSlider::new(1007,12,100,30,""); master.set_range(0.,1.); master.set_step(0.01,1); master.set_value(0.75);
     master.set_callback(move |w| s.send(Msg::Master(w.value() as f32)));
 
-    let mut view = Choice::new(12,48,150,27,""); view.add_choice("Arrange - Piano|Session clips|Mixer|Audio editor|Instrument FX|MIDI - Record - Compose|Automation"); view.set_value(0);
+    let mut view = Choice::new(12,48,150,27,""); view.add_choice("Arrange - Piano|Session clips|Mixer|Audio editor|Instrument FX|MIDI - Record - Compose|Automation|SoundFont|Mixer FX"); view.set_value(0);
     let vs=state.clone(); view.set_callback(move |w| { vs.borrow_mut().view=w.value().max(0) as usize; });
     let _pattern_label=frame(173,48,67,27,"Pattern");
     let mut pattern=Choice::new(242,48,82,27,""); pattern.add_choice("A|B|C|D"); pattern.set_value(0);
@@ -161,6 +162,24 @@ fn main() {
         let position=model.playhead.load(Ordering::Relaxed).checked_sub(1);
         let offset=model.page*PAGE_BARS;
         rect(x,y,f.w(),f.h(),BG);
+        if model.view==7 {
+            rect(x,y,1096,34,PANEL);text("SOUNDFONT INSTRUMENT  •  Select a track, load SF2, choose bank and program",x+10,y,1076,34,TEXT);
+            for (i,label) in ["Load SF2","Remove SF2","Previous","Next"].into_iter().enumerate(){let xx=x+10+i as i32*148;rect(xx,y+45,140,35,LINE);text(label,xx+10,y+45,130,35,TEXT);}
+            let t=&p.tracks[model.selected];
+            if let Some(sf)=&t.sf{let presets=sf.presets();let page=model.sf_page.min(presets.len().saturating_sub(1)/32);
+                text(&format!("{} | Track {} | Bank {} / Program {} : {} | Page {}/{}",sf.file_name,model.selected+1,sf.bank,sf.program,sf.preset_name,page+1,(presets.len()+31)/32),x+10,y+88,1070,30,TEXT);
+                for (i,(bank,program,name)) in presets.iter().skip(page*32).take(32).enumerate(){let col=i/16;let row=i%16;let xx=x+10+col as i32*540;let yy=y+125+row as i32*26;rect(xx,yy,530,24,if *bank==sf.bank&&*program==sf.program{0x35634f}else{PANEL});text(&format!("{:03} : {:03}   {}",bank,program,name),xx+6,yy,520,24,TEXT);}
+            }else{text("No SoundFont on this channel. Load an SF2 file; the file is embedded in the project.",x+10,y+100,1070,30,TEXT);}return;
+        }
+        if model.view==8 {
+            rect(x,y,1096,34,PANEL);text("MIXER FX  •  Channel EQ and compression  •  Two group buses  •  Shared reverb return",x+10,y,1076,34,TEXT);
+            let t=&p.tracks[model.selected];text(&format!("Channel {} — {}",model.selected+1,t.voice.name()),x+10,y+42,500,28,TEXT);
+            for (i,(label,v)) in [("Bass +/-12 dB",(t.fx.bass+1.)/2.),("Treble +/-12 dB",(t.fx.treble+1.)/2.),("Compression",t.fx.compression),("Reverb send",t.fx.reverb_send)].into_iter().enumerate(){let yy=y+85+i as i32*55;text(label,x+10,yy,140,28,TEXT);rect(x+160,yy+9,340,12,LINE);rect(x+160,yy+9,(340.*v)as i32,12,BLUE);}
+            for (i,label) in ["Direct","Bus A","Bus B"].into_iter().enumerate(){let xx=x+10+i as i32*165;rect(xx,y+315,155,35,if t.fx.bus as usize==i{0x35634f}else{LINE});text(label,xx+12,y+315,145,35,TEXT);}
+            text("BUS AND MASTER PROCESSING",x+555,y+42,500,28,TEXT);
+            for (i,(label,v)) in [("Bus A gain",p.mixer.bus_gain[0]),("Bus B gain",p.mixer.bus_gain[1]),("Bus A comp",p.mixer.bus_compression[0]),("Bus B comp",p.mixer.bus_compression[1]),("Master comp",p.mixer.master_compression),("Reverb return",p.mixer.reverb_return)].into_iter().enumerate(){let yy=y+85+i as i32*55;text(label,x+555,yy,135,28,TEXT);rect(x+695,yy+9,370,12,LINE);rect(x+695,yy+9,(370.*v)as i32,12,GREEN);}
+            return;
+        }
         if model.view==6 {
             rect(x,y,1096,34,PANEL);text("AUTOMATION  •  Song mode  •  Left-click sets point, right-click removes  •  Select channel in arrangement or mixer",x+10,y,1076,34,TEXT);
             let t=&p.tracks[model.selected];text(&format!("Track {} — {}",model.selected+1,t.voice.name()),x+10,y+39,1070,30,TEXT);
@@ -309,6 +328,17 @@ fn main() {
     editor.handle(move |f,e| {
         let x=app::event_x()-f.x(); let y=app::event_y()-f.y();
         let (view,offset)={let z=hs.borrow();(z.view,z.page*PAGE_BARS)};
+        if view==7{
+            if e!=Event::Push{return false;}if (10..602).contains(&x)&&(45..80).contains(&y){match (x-10)/148{0=>s.send(Msg::SfLoad),1=>s.send(Msg::SfRemove),2=>s.send(Msg::SfPage(-1)),3=>s.send(Msg::SfPage(1)),_=>{}}}
+            else if (10..1090).contains(&x)&&(125..541).contains(&y){let st=hs.borrow();let t=&st.p.tracks[st.selected];if let Some(sf)=&t.sf{let page=st.sf_page.min(sf.presets().len().saturating_sub(1)/32);let i=((x-10)/540)as usize*16+((y-125)/26)as usize;s.send(Msg::SfPreset(page*32+i));}}
+            return true;
+        }
+        if view==8{
+            if !matches!(e,Event::Push|Event::Drag){return false;}
+            if (160..500).contains(&x)&&(85..305).contains(&y){s.send(Msg::Fx(((y-85)/55)as usize,(x-160)as f32/340.));}
+            else if (695..1065).contains(&x)&&(85..415).contains(&y){s.send(Msg::MixerFx(((y-85)/55)as usize,(x-695)as f32/370.));}
+            else if e==Event::Push&&(10..505).contains(&x)&&(315..350).contains(&y){s.send(Msg::Bus(((x-10)/165)as u8));}return true;
+        }
         if view==6{
             if e!=Event::Push{return false;}if (100..1060).contains(&x){let b=((x-100)/30)as usize;for lane in 0..2{let yy=114+lane*225;if (yy..yy+170).contains(&y){let v=(1.-(y-yy)as f32/165.).clamp(0.,1.);let value=if app::event_mouse_button()==app::MouseButton::Right{None}else{Some(if lane==0{v}else{v*2.-1.})};s.send(Msg::Auto(lane==0,b,value));}}}return true;
         }
@@ -470,6 +500,13 @@ fn main() {
                 }
                 Msg::Audition(k,v)=>{if audio.is_none(){audio=Audio::new().ok();}if let Some(a)=audio.as_mut(){if let Err(e)=a.audition(&st.p.tracks[t],k,v){status.set_label(&e);}}}
                 Msg::Capture=>{if let Some((track,clip_slot,c))=capture.take(){st.recording=false;match c.finish(0){Ok(clip)=>{st.p.tracks[track].set_clip(clip_slot,Some(clip));st.selected=track;st.audio_slot=clip_slot;dirty=true;},Err(e)=>status.set_label(&format!("Recording failed: {e}"))}}else{match devices::Capture::start(){Ok(c)=>{capture=Some((t,aslot,c));st.recording=true;status.set_label("Recording default microphone (30s max); click Stop recording");},Err(e)=>status.set_label(&format!("Recording failed: {e}"))}}}
+                Msg::Fx(i,v)=>{let f=&mut st.p.tracks[t].fx;match i{0=>f.bass=v*2.-1.,1=>f.treble=v*2.-1.,2=>f.compression=v,3=>f.reverb_send=v,_=>{}}dirty=true;}
+                Msg::Bus(v)=>{st.p.tracks[t].fx.bus=v;dirty=true;}
+                Msg::MixerFx(i,v)=>{let f=&mut st.p.mixer;match i{0|1=>f.bus_gain[i]=v,2|3=>f.bus_compression[i-2]=v,4=>f.master_compression=v,5=>f.reverb_return=v,_=>{}}dirty=true;}
+                Msg::SfLoad=>if let Some(path)=file(false,"*.sf2"){match rust_gpt_lmms::soundfont::Instrument::import(&path){Ok(sf)=>{if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);st.p.tracks[t].sf=Some(sf);st.p.tracks[t].voice=Voice::Sine;st.sf_page=0;dirty=true;},Err(e)=>status.set_label(&format!("SF2: {e}"))}},
+                Msg::SfRemove=>{if st.p.tracks[t].sf.take().is_some(){if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);dirty=true;}}
+                Msg::SfPreset(i)=>if let Some(sf)=st.p.tracks[t].sf.as_mut(){match sf.select(i){Ok(())=>{if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);dirty=true;},Err(e)=>status.set_label(&e)}},
+                Msg::SfPage(v)=>{let count=st.p.tracks[t].sf.as_ref().map_or(0,|sf|sf.presets().len());st.sf_page=(st.sf_page as i32+v).max(0)as usize;st.sf_page=st.sf_page.min(count.saturating_sub(1)/32);}
                 Msg::Page(p)=>st.page=p.min(BARS/PAGE_BARS-1),
                 Msg::Swing(v)=>{st.p.swing=v;dirty=true;}
                 Msg::Metronome(v)=>{st.p.metronome=v;dirty=true;}
@@ -500,7 +537,7 @@ fn main() {
                     if sink.is_paused(){sink.play();status.set_label("Playing");}else{sink.pause();status.set_label("Paused");}
                 },
                 Msg::Stop => { if let Some(a)=audio.as_mut(){a.stop();} st.playhead.store(0,Ordering::Relaxed); status.set_label("Stopped"); }
-                Msg::Select(i)=>st.selected=i,
+                Msg::Select(i)=>{st.selected=i;st.sf_page=0;},
                 Msg::Bpm(v)=>{st.p.bpm=v;dirty=true;}
                 Msg::Master(v)=>{st.p.master=v;dirty=true;}
                 Msg::Gain(v)=>{st.p.tracks[t].gain=v;dirty=true;}
@@ -523,8 +560,8 @@ fn main() {
                 Msg::MoveClip(i,a,b)=>{dirty=st.p.tracks[i].move_clip(a,b);st.selected=i;}
                 Msg::Note(n,k)=>{if !st.p.tracks[t].voice.drum(){let mut p=st.p.tracks[t].pattern(slot);p.notes[n][k]=!p.notes[n][k];p.lengths[n][k]=nl.min((STEPS-k) as u8);p.velocities[n][k]=nv;st.p.tracks[t].set_pattern(slot,p);dirty=true;}}
                 Msg::NoteDrag(n,k,to,step)=>{if !st.p.tracks[t].voice.drum(){let mut p=st.p.tracks[t].pattern(slot);if p.notes[n][k] && !p.notes[to][step] {p.notes[n][k]=false;p.notes[to][step]=true;p.lengths[to][step]=p.lengths[n][k].min((STEPS-step) as u8);p.velocities[to][step]=p.velocities[n][k];st.p.tracks[t].set_pattern(slot,p);dirty=true;}}}
-                Msg::Undo=>{if let Some(p)=st.undo.pop(){st.redo.push(before.clone());st.p=p;status.set_label("Undo");}}
-                Msg::Redo=>{if let Some(p)=st.redo.pop(){st.undo.push(before.clone());st.p=p;status.set_label("Redo");}}
+                Msg::Undo=>{if let Some(p)=st.undo.pop(){if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);st.redo.push(before.clone());st.p=p;status.set_label("Undo");}}
+                Msg::Redo=>{if let Some(p)=st.redo.pop(){if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);st.undo.push(before.clone());st.p=p;status.set_label("Redo");}}
                 Msg::Clear=>{st.p.tracks[t].set_pattern(slot,Default::default());dirty=true;}
             }
             if dirty {

@@ -125,3 +125,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC28 consolidated native GUI qualification
 - RC27 all six independent effect/instrument processing tests and publication passed. Add embedded CLAP fallback, Linux FD services and VST3 host frame/run-loop, independent native GUI apply/cancel and state recall qualification. Do not call stable until physical audio/MIDI and remaining compatibility evidence exists.
+
+## RC29 editor correction
+- RC28 published: all processing passed, five of six editor tests passed. Add bounded VST3 host message attributes and change-only controller capture, require all six named editor lifecycle tests. Do not add unrelated features in lieu of physical release evidence.

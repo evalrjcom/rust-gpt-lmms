@@ -26,3 +26,5 @@ RC25: select the actual audio input/output in MIDI/Recording before loopback; se
 RC26: Linux CI tests separately packaged DISTRHO effects and instruments and stores qualification/plugins.json. This is independent plugin processing evidence only; inspect per-class results rather than assuming every plugin passed. Run the included qualification script against explicitly trusted Windows plugins (requires Python 3) for additional processing evidence. Native editor behavior, physical I/O, monitoring, MIDI timing and clean installations still require direct tests.
 
 RC28: independent GUI qualification attempts actual native window creation, event pumping, Apply, Cancel and captured preset processing under Linux Xvfb. It does not simulate arbitrary plugin parameter edits, qualify all plugins, or test Windows GUI or physical devices. Perform the remaining manual tests against the exact packaged commit.
+
+RC29 requires every named Linux plugin/format editor to pass automated lifecycle and preset processing before publication. This still does not validate physical audio/MIDI or actual Windows native GUI interactions.

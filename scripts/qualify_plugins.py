@@ -136,6 +136,7 @@ def main():
     parser.add_argument("--require-instruments-both-formats", action="store_true")
     parser.add_argument("--test-gui", action="store_true")
     parser.add_argument("--require-editors-both-formats", action="store_true")
+    parser.add_argument("--require-all-editors", action="store_true")
     args = parser.parse_args()
     exe = args.exe.resolve(strict=True)
     if len(args.plugin) > 16:
@@ -144,7 +145,7 @@ def main():
     for kind, role, path in args.plugin:
         if kind not in ("clap", "vst3") or role not in ("effect", "instrument"):
             parser.error("format must be clap/vst3 and role effect/instrument")
-        result = probe(exe, kind, role, Path(path), args.test_gui or args.require_editors_both_formats)
+        result = probe(exe, kind, role, Path(path), args.test_gui or args.require_editors_both_formats or args.require_all_editors)
         results.append(result)
         print(json.dumps(result, ensure_ascii=False), flush=True)
     gates = {kind: any(r["format"] == kind and r["role"] == "effect" and r["passed"]
@@ -156,14 +157,15 @@ def main():
             ids.setdefault((result["format"], item["id"]), []).append({"name": item["name"], "path": result["path"]})
     collisions = [{"format": kind, "id": ident, "plugins": entries} for (kind, ident), entries in ids.items() if len({e["name"] for e in entries}) > 1]
     editors = {kind: any(r["format"] == kind and any(c.get("editor_passed") for c in r.get("classes", [])) for r in results) for kind in ("clap", "vst3")}
+    all_editors = bool(results) and all(any(c.get("editor_passed") for c in r.get("classes", [])) for r in results)
     report = {"platform": platform.platform(), "commit": os.getenv("GITHUB_SHA"),
               "binary_sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
               "package_versions": os.getenv("RGM_QUALIFICATION_PACKAGES", "not supplied"),
               "results": results, "effect_gate": gates, "instrument_gate": instruments, "identity_collisions": collisions,
-              "physical_hardware_tested": False, "native_gui_tested": args.test_gui or args.require_editors_both_formats, "editor_gate": editors}
+              "physical_hardware_tested": False, "native_gui_tested": args.test_gui or args.require_editors_both_formats, "editor_gate": editors, "all_selected_editors_passed": all_editors}
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    return 0 if (not args.require_effects_both_formats or all(gates.values())) and (not args.require_instruments_both_formats or all(instruments.values())) and (not args.require_editors_both_formats or all(editors.values())) else 1
+    return 0 if (not args.require_effects_both_formats or all(gates.values())) and (not args.require_instruments_both_formats or all(instruments.values())) and (not args.require_editors_both_formats or all(editors.values())) and (not args.require_all_editors or all_editors) else 1
 
 if __name__ == "__main__":
     raise SystemExit(main())

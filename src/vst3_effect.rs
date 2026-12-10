@@ -81,11 +81,79 @@ unsafe fn classes(f:&ComPtr<IPluginFactory>)->Result<Vec<(Descriptor,TUID)>,Stri
 /// # Safety
 /// The selected binary must be trusted; run only in the native worker.
 pub unsafe fn scan(path:&Path)->Result<Vec<Descriptor>,String>{let module=Module::open(path)?;let factory=module.factory()?;Ok(classes(&factory)?.into_iter().map(|(d,_)|d).collect())}
+// Host-owned VST3 messages and attributes used by controller/processor
+// connections and native editor notifications. Bound allocations per message;
+// returned binary pointers remain valid until that attribute is replaced.
+enum Attribute{Int(i64),Float(f64),Text(Vec<u16>),Binary(Vec<u8>)}
+struct Attributes(RefCell<std::collections::BTreeMap<Vec<u8>,Attribute>>);
+impl Class for Attributes{type Interfaces=(IAttributeList,);}
+impl Attributes{
+    fn new()->Self{Self(RefCell::new(std::collections::BTreeMap::new()))}
+    unsafe fn key(id:*const std::ffi::c_char)->Option<Vec<u8>>{
+        if id.is_null(){return None;}for n in 0..=255{if *id.add(n)==0{return Some(std::slice::from_raw_parts(id.cast::<u8>(),n).to_vec());}}None
+    }
+    fn size(a:&Attribute)->usize{match a{Attribute::Int(_)|Attribute::Float(_)=>8,Attribute::Text(t)=>t.len()*2,Attribute::Binary(b)=>b.len()}}
+    unsafe fn put(&self,id:*const std::ffi::c_char,value:Attribute)->tresult{
+        let Some(key)=Self::key(id)else{return kInvalidArgument;};
+        let mut attrs=self.0.borrow_mut();
+        if !attrs.contains_key(&key)&&attrs.len()>=256{return kResultFalse;}
+        let total:usize=attrs.iter().filter(|(k,_)|**k!=key).map(|(_,a)|Self::size(a)).sum();
+        if total+Self::size(&value)>1024*1024{return kResultFalse;}
+        attrs.insert(key,value);kResultOk
+    }
+}
+impl IAttributeListTrait for Attributes{
+    unsafe fn setInt(&self,id:*const std::ffi::c_char,value:i64)->tresult{self.put(id,Attribute::Int(value))}
+    unsafe fn getInt(&self,id:*const std::ffi::c_char,out:*mut i64)->tresult{
+        if out.is_null(){return kInvalidArgument;}let Some(key)=Self::key(id)else{return kInvalidArgument;};
+        if let Some(Attribute::Int(v))=self.0.borrow().get(&key){*out=*v;kResultOk}else{kResultFalse}
+    }
+    unsafe fn setFloat(&self,id:*const std::ffi::c_char,value:f64)->tresult{self.put(id,Attribute::Float(value))}
+    unsafe fn getFloat(&self,id:*const std::ffi::c_char,out:*mut f64)->tresult{
+        if out.is_null(){return kInvalidArgument;}let Some(key)=Self::key(id)else{return kInvalidArgument;};
+        if let Some(Attribute::Float(v))=self.0.borrow().get(&key){*out=*v;kResultOk}else{kResultFalse}
+    }
+    unsafe fn setString(&self,id:*const std::ffi::c_char,text:*const TChar)->tresult{
+        if text.is_null(){return kInvalidArgument;}
+        for n in 0..=16383{if *text.add(n)==0{return self.put(id,Attribute::Text(std::slice::from_raw_parts(text,n+1).to_vec()));}}kResultFalse
+    }
+    unsafe fn getString(&self,id:*const std::ffi::c_char,out:*mut TChar,size:u32)->tresult{
+        let n=size as usize/2;if out.is_null()||n==0{return kInvalidArgument;}let Some(key)=Self::key(id)else{return kInvalidArgument;};
+        if let Some(Attribute::Text(v))=self.0.borrow().get(&key){let len=v.len().min(n);ptr::copy_nonoverlapping(v.as_ptr(),out,len);*out.add(len-1)=0;if v.len()<=n{kResultOk}else{kResultFalse}}else{kResultFalse}
+    }
+    unsafe fn setBinary(&self,id:*const std::ffi::c_char,data:*const c_void,size:u32)->tresult{
+        if size>1024*1024||size>0&&data.is_null(){return kInvalidArgument;}
+        self.put(id,Attribute::Binary(if size==0{Vec::new()}else{std::slice::from_raw_parts(data.cast::<u8>(),size as usize).to_vec()}))
+    }
+    unsafe fn getBinary(&self,id:*const std::ffi::c_char,out:*mut *const c_void,size:*mut u32)->tresult{
+        if out.is_null()||size.is_null(){return kInvalidArgument;}*out=ptr::null();*size=0;
+        let Some(key)=Self::key(id)else{return kInvalidArgument;};
+        if let Some(Attribute::Binary(v))=self.0.borrow().get(&key){*out=v.as_ptr().cast();*size=v.len()as u32;kResultOk}else{kResultFalse}
+    }
+}
+struct Message{id:RefCell<Vec<std::ffi::c_char>>,attributes:ComPtr<IAttributeList>}
+impl Class for Message{type Interfaces=(IMessage,);}
+impl IMessageTrait for Message{
+    unsafe fn getMessageID(&self)->FIDString{self.id.borrow().as_ptr()}
+    unsafe fn setMessageID(&self,id:FIDString){
+        let mut v=self.id.borrow_mut();v.clear();
+        if !id.is_null(){for n in 0..255{let c=*id.add(n);if c==0{break;}v.push(c);}}v.push(0);
+    }
+    unsafe fn getAttributes(&self)->*mut IAttributeList{self.attributes.as_ptr()}
+}
 struct Host;
 impl Class for Host{type Interfaces=(IHostApplication,);}
 impl IHostApplicationTrait for Host{
     unsafe fn getName(&self,name:*mut String128)->tresult{if name.is_null(){return kInvalidArgument;}*name=[0;128];for(i,c)in "Rust GPT LMMS".encode_utf16().enumerate(){(*name)[i]=c;}kResultOk}
-    unsafe fn createInstance(&self,_:*mut TUID,_:*mut TUID,out:*mut *mut c_void)->tresult{if !out.is_null(){*out=ptr::null_mut();}kNoInterface}
+    unsafe fn createInstance(&self,cid:*mut TUID,iid:*mut TUID,out:*mut *mut c_void)->tresult{
+        if out.is_null(){return kInvalidArgument;}*out=ptr::null_mut();if cid.is_null()||iid.is_null(){return kInvalidArgument;}
+        let cid=std::slice::from_raw_parts(cid.cast::<u8>(),16);
+        let object=if cid==IMessage::IID.as_slice(){
+            let Some(attributes)=ComWrapper::new(Attributes::new()).to_com_ptr::<IAttributeList>()else{return kResultFalse;};
+            ComWrapper::new(Message{id:RefCell::new(vec![0]),attributes}).to_com_ptr::<FUnknown>()
+        }else if cid==IAttributeList::IID.as_slice(){ComWrapper::new(Attributes::new()).to_com_ptr::<FUnknown>()}else{return kNoInterface;};
+        let Some(object)=object else{return kResultFalse;};let raw=object.as_ptr();((*(*raw).vtbl).queryInterface)(raw,iid,out)
+    }
 }
 struct Instance{component:ComPtr<IComponent>,processor:Option<ComPtr<IAudioProcessor>>,active:bool,processing:bool,buses:[bool;2],event_bus:bool}
 impl Drop for Instance{fn drop(&mut self){unsafe{
@@ -260,7 +328,7 @@ unsafe fn sync_controller(component:&ComPtr<IComponent>,c:&Controller,stored:Opt
         let stream=state_input(bytes)?;let status=c.raw.setComponentState(stream.as_ptr());if status!=kNotImplemented{ok(status,"sync controller state")?;}
     }
     if let Some(bytes)=stored{let stream=state_input(bytes)?;ok(c.raw.setState(stream.as_ptr()),"restore controller state")?;}
-    check_values(values,&parameters(&c.raw)?)?;for &(id,value) in values{ok(c.raw.setParamNormalized(id,value),"set controller parameter")?;}Ok(())
+    check_values(values,&parameters(&c.raw)?)?;for &(id,value) in values{if (c.raw.getParamNormalized(id)-value).abs()>1e-9{ok(c.raw.setParamNormalized(id,value),"set controller parameter")?;}}Ok(())
 }
 /// Edit/inspect on a stopped, explicitly authorized component. The callback
 /// can use its native editor view or a generic parameter dialog. Capture
@@ -277,11 +345,19 @@ pub unsafe fn configure(path:&Path,index:i32,settings:&Settings,mut edit:impl Fn
     let c=controller(&instance.component,&factory,&host)?.ok_or("Plugin exposes no edit controller")?;
     sync_controller(&instance.component,&c,stored,&settings.values)?;
     let initial=parameters(&c.raw)?;validate_automation(settings,&initial)?;let Some(edits)=edit(&c.raw,&initial)?else{return Ok(None);};
-    // Capture normalized changes reported by GUI callbacks, not only getParamNormalized.
-    let mut values=parameters(&c.raw)?.into_iter().map(|p|(p.id,p.value)).collect::<Vec<_>>();
-    for (id,value) in c.handler.0.borrow().iter().copied().chain(edits){if let Some(v)=values.iter_mut().find(|v|v.0==id){v.1=value;}else{return Err("Editor reported unknown parameter".into());}}
+    // Do not echo every untouched controller parameter into the controller.
+    // Some instruments expose MIDI-mapped pseudo-parameters that can be read
+    // but cannot be assigned through setParamNormalized. Preserve explicit
+    // saved overrides, actual GUI changes and explicit generic edits only.
+    let mut values=settings.values.clone();
+    let merge=|values:&mut Vec<(u32,f64)>,id:u32,value:f64|{
+        if let Some(v)=values.iter_mut().find(|v|v.0==id){v.1=value;}else{values.push((id,value));}
+    };
+    for p in parameters(&c.raw)?{if let Some(old)=initial.iter().find(|x|x.id==p.id){if (old.value-p.value).abs()>1e-9{merge(&mut values,p.id,p.value);}}}
+    for (id,value) in c.handler.0.borrow().iter().copied(){merge(&mut values,id,value);}
+    check_values(&edits,&initial)?;
+    for (id,value) in edits{if (c.raw.getParamNormalized(id)-value).abs()>1e-9{ok(c.raw.setParamNormalized(id,value),"apply explicit controller value")?;}merge(&mut values,id,value);}
     check_values(&values,&initial)?;
-    for &(id,value) in &values{ok(c.raw.setParamNormalized(id,value),"apply controller value")?;}
     let component=capture_state(|s|instance.component.getState(s))?;
     let controller_state=capture_state(|s|c.raw.getState(s))?;
     let native_state=match component{Some(bytes)=>Some(pack_state(bytes,controller_state)?),None=>{if controller_state.is_some(){return Err("Controller state cannot be persisted without component state".into());}None}};
@@ -418,4 +494,25 @@ pub unsafe fn stream(path:&Path,index:i32,settings:&Settings,instrument:bool,rea
         let mut s=settings();s.automation[0].value=1.1;assert!(validate_settings(&s,false).is_err());
         let mut s=settings();s.automation.push(s.automation.last().unwrap().clone());assert!(validate_settings(&s,false).is_err());
     }
+}
+
+#[cfg(test)]mod host_message_tests{
+    use super::*;
+    #[test]fn host_factory_message_and_attribute_roundtrip(){unsafe{
+        let host=ComWrapper::new(Host).to_com_ptr::<IHostApplication>().unwrap();
+        let mut cid:TUID=IMessage::IID.map(|b|b as i8);let mut iid=cid;let mut raw=ptr::null_mut();
+        assert_eq!(host.createInstance(&mut cid,&mut iid,&mut raw),kResultOk);
+        let msg=ComPtr::<IMessage>::from_raw(raw.cast()).unwrap();
+        msg.setMessageID(b"test\0".as_ptr().cast());assert_eq!(std::ffi::CStr::from_ptr(msg.getMessageID()).to_bytes(),b"test");
+        let attrs=vst3::ComRef::from_raw(msg.getAttributes()).unwrap();let key=b"value\0".as_ptr().cast();
+        assert_eq!(attrs.setInt(key,17),kResultOk);let mut i=0;assert_eq!(attrs.getInt(key,&mut i),kResultOk);assert_eq!(i,17);
+        assert_eq!(attrs.setFloat(key,0.75),kResultOk);let mut n=0.;assert_eq!(attrs.getFloat(key,&mut n),kResultOk);assert_eq!(n,0.75);
+        assert_eq!(attrs.getInt(key,&mut i),kResultFalse);
+        let text=[65u16,66,0];let mut out=[0u16;3];assert_eq!(attrs.setString(key,text.as_ptr()),kResultOk);
+        assert_eq!(attrs.getString(key,out.as_mut_ptr(),6),kResultOk);assert_eq!(out,text);
+        let b=[1u8,2,3,4];assert_eq!(attrs.setBinary(key,b.as_ptr().cast(),4),kResultOk);
+        let mut p=ptr::null();let mut size=0;assert_eq!(attrs.getBinary(key,&mut p,&mut size),kResultOk);assert_eq!(size,4);assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(),4),b);
+        assert_eq!(attrs.setBinary(key,b.as_ptr().cast(),1024*1024+1),kInvalidArgument);
+        let mut bad=[0i8;16];let mut raw=ptr::null_mut();assert_eq!(host.createInstance(&mut bad,&mut iid,&mut raw),kNoInterface);assert!(raw.is_null());
+    }}
 }

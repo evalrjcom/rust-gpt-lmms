@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.29 — VST3 messaging and strict native editor qualification
+- Host-created VST3 message/attribute objects with bounded payloads and ownership tests.
+- Preserve explicit edits without reapplying untouched controller parameters.
+- Require all named independent plugin editor configurations to pass.
+
+
 ## 1.0.0-rc.28 — consolidated native editor qualification
 - Embedded CLAP fallback and Linux POSIX FD service.
 - VST3 frame resize and bounded Linux run-loop callbacks.

@@ -1,0 +1,98 @@
+{
+  "schema": 1,
+  "commit": "1ba6126d3c0da7c952cdfe04896f132f7c38655f",
+  "platforms": {
+    "windows": {
+      "package_sha256": "301b400c8bbe695547881ffaf0e200bbb7e932c2e17365d8ede65c5673780707",
+      "physical_machine": false,
+      "tester": "",
+      "tested_at_utc": "",
+      "os_version": "",
+      "audio_interface": "",
+      "audio_driver": "",
+      "midi_controller": "",
+      "plugin_versions": "",
+      "evidence_location": "",
+      "sample_rate_hz": null,
+      "buffer_frames": null,
+      "gates": {
+        "audio_output": {
+          "status": "not_run",
+          "observations": "",
+          "evidence": ""
+        },
+        "recording": {
+          "status": "not_run",
+          "observations": "",
+          "evidence": ""
+        },
+        "monitoring": {
+          "status": "not_run",
+          "observations": "",
+          "evidence": ""
+        },
+        "midi": {
+          "status": "not_run",
+          "observations": "",
+          "evidence": ""
+        },
+        "native_compatibility": {
+          "status": "not_run",
+          "observations": "",
+          "evidence": ""
+        },
+        "clean_install": {
+          "status": "not_run",
+          "observations": "",
+          "evidence": ""
+        }
+      }
+    },
+    "linux": {
+      "package_sha256": "f3fbaf8ed93630e0150ebd0e7c83f883a539d28106e83304cfce74751f2ac198",
+      "physical_machine": false,
+      "tester": "",
+      "tested_at_utc": "",
+      "os_version": "",
+      "audio_interface": "",
+      "audio_driver": "",
+      "midi_controller": "",
+      "plugin_versions": "",
+      "evidence_location": "",
+      "sample_rate_hz": null,
+      "buffer_frames": null,
+      "gates": {
+        "audio_output": {
+          "status": "not_run",
+          "observations": "",
+          "evidence": ""
+        },
+        "recording": {
+          "status": "not_run",
+          "observations": "",
+          "evidence": ""
+        },
+        "monitoring": {
+          "status": "not_run",
+          "observations": "",
+          "evidence": ""
+        },
+        "midi": {
+          "status": "not_run",
+          "observations": "",
+          "evidence": ""
+        },
+        "native_compatibility": {
+          "status": "not_run",
+          "observations": "",
+          "evidence": ""
+        },
+        "clean_install": {
+          "status": "not_run",
+          "observations": "",
+          "evidence": ""
+        }
+      }
+    }
+  }
+}

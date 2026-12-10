@@ -131,3 +131,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC30 consolidated cross-platform compatibility gate
 - RC29 all six independent Linux effect/instrument and editor lifecycle checks passed. RC30 extends the same mandatory qualification to Windows using the fixed official DISTRHO v1.7 win64 archive, and preserves platform-specific evidence with both release packages. Fix failures on RC30 without bumping the version. Once both platforms pass, do not invent new RCs for unrelated features: the outstanding physical acceptance gates require actual devices and clean-machine testing.
+
+## Final qualification preparation (no new RC)
+RC30 publication and exact tag verified; all twelve named plugin/format/platform audio, GUI lifecycle and preset recall checks passed. The final qualification branch adds an independent package-evidence validator and a structured, explicitly unexecuted physical acceptance report tied to RC30's archive digests. Do not merge this branch into main with the already published RC30 version. Do not treat a structural report check as proof of physical testing. Collect and review actual evidence before deciding the stable release procedure; requalify any changed binaries.

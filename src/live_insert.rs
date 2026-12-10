@@ -21,7 +21,7 @@ impl Insert{
         let mut command=Command::new(std::env::current_exe().map_err(|e|e.to_string())?);
         command.arg(if config.instrument{"--clap-instrument-stream"}else{"--clap-stream"}).arg(&config.path).arg(config.index.to_string());
         let instrument=config.instrument;
-        let settings_dir=if let Some(s)=config.settings.as_ref().filter(|_|!instrument){let d=tempfile::tempdir().map_err(|e|e.to_string())?;let p=d.path().join("settings.json");clap_effect::save_settings(&p,s)?;command.arg(p);Some(d)}else{None};
+        let settings_dir=if let Some(s)=config.settings.as_ref(){let d=tempfile::tempdir().map_err(|e|e.to_string())?;let p=d.path().join("settings.json");clap_effect::save_settings(&p,s)?;command.arg(p);Some(d)}else{None};
         let mut child=command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e|e.to_string())?;
         let mut input=child.stdin.take().ok_or("No worker stdin")?;
         let mut output=child.stdout.take().ok_or("No worker stdout")?;
@@ -157,10 +157,10 @@ impl ChannelRack{
         Ok(Some(Self{inserts,frames:vec![rust_gpt_lmms::MixFrame::silence();max],pos:0}))
     }
     pub fn tail_frames(&self)->usize{self.frames.len()}
-    pub fn frame(&mut self,frame:rust_gpt_lmms::MixFrame,notes:&[u8;128],accept_live:bool)->rust_gpt_lmms::MixFrame{
+    pub fn frame(&mut self,frame:rust_gpt_lmms::MixFrame,mut notes_for:impl FnMut(usize)->[u8;128],accept_live:bool)->rust_gpt_lmms::MixFrame{
         let mut delayed=std::mem::replace(&mut self.frames[self.pos],frame);
         self.pos=(self.pos+1)%self.frames.len();
-        for i in &mut self.inserts{let gain=if i.gains.is_empty(){[1.;2]}else{let x=std::mem::replace(&mut i.gains[i.gain_pos],frame.channel_gain[i.track]);i.gain_pos=(i.gain_pos+1)%i.gains.len();x};let combined=if i.insert.instrument&&accept_live{std::array::from_fn(|k|notes[k].max(i.held[k].load(Ordering::Relaxed)))}else{*notes};let mut wet=i.insert.frame_notes(frame.channels[i.track],Some(&combined),gain);
+        for i in &mut self.inserts{let gain=if i.gains.is_empty(){[1.;2]}else{let x=std::mem::replace(&mut i.gains[i.gain_pos],frame.channel_gain[i.track]);i.gain_pos=(i.gain_pos+1)%i.gains.len();x};let notes=if i.insert.instrument{notes_for(i.track)}else{[0;128]};let combined=if i.insert.instrument&&accept_live{std::array::from_fn(|k|notes[k].max(i.held[k].load(Ordering::Relaxed)))}else{notes};let mut wet=i.insert.frame_notes(frame.channels[i.track],Some(&combined),gain);
             if !i.extra.is_empty(){wet=std::mem::replace(&mut i.extra[i.pos],wet);i.pos=(i.pos+1)%i.extra.len();}
             delayed.channels[i.track]=wet;
         }delayed

@@ -46,7 +46,7 @@ unsafe fn instrument_process(p:*const clap_plugin,q:&clap_process)->clap_process
                 if (0..128).contains(&n.key){s.voices[n.key as usize]=if (*h).type_==CLAP_EVENT_NOTE_ON{n.velocity as f32*0.25}else{0.};}}
             at+=1;
         }
-        let amp=s.voices.iter().sum::<f32>().min(0.9);let v=if (q.steady_time+i as i64)%2==0{amp}else{-amp};
+        let amp=(s.voices.iter().sum::<f32>()*s.gain as f32*2.).min(0.9);let v=if (q.steady_time+i as i64)%2==0{amp}else{-amp};
         for ch in 0..2{*(*b.data32.add(ch)).add(i as usize)=v;}
     }CLAP_PROCESS_CONTINUE
 }

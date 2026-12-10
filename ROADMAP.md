@@ -80,3 +80,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC15 native instrument export and input
 - Shared persistent instrument DSP for streaming and full mix export, native note/gain alignment, direct MIDI and virtual keyboard note input while playing. Fixture verifies exported instrument audio against sequencer reference. Native GUI, VST3, stopped audition, per-note expression, native instrument presets, plugin-inclusive stems and hardware remain open.
+
+## RC16 multiple instruments and stem export
+- RC14 and RC15 both passed Windows/Linux/core and publication. RC16 removes the single live native instrument restriction, supports native instrument state/parameter preset recall and plugin-inclusive staged track stems. Master inserts remain excluded from stems. Native GUI, VST3, third-party plugin compatibility and physical hardware validation remain release gates.

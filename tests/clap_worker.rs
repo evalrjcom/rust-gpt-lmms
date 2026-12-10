@@ -146,3 +146,32 @@ fn fixture_worker_lifecycle_and_audio(){
     }
     assert_eq!(actual.len(),expected.len());assert!(actual.iter().zip(expected).all(|(a,b)|(*a as i32-b as i32).abs()<=1));
 }
+
+#[test]fn two_instruments_presets_and_native_stems(){
+    use rust_gpt_lmms::{Project,Mode,LiveSequencer,clap_effect::{RackSpec,Settings}};
+    let Some(path)=std::env::var_os("RGM_CLAP_FIXTURE")else{return;};let path=std::fs::canonicalize(path).unwrap();
+    let tmp=tempfile::tempdir().unwrap();let project=tmp.path().join("song.rgm");let output=tmp.path().join("rack.wav");let request=tmp.path().join("rack.json");
+    let mut p=Project::demo();p.bpm=240;p.metronome=false;p.save(&project).unwrap();
+    let settings=Settings{plugin_id:"org.rgm.fixture.instrument".into(),values:vec![(17,0.25)],wet:1.,native_state:None};
+    let rack:Vec<_>=[0,1].into_iter().map(|track|RackSpec{path:path.clone(),index:1,track:Some(track),instrument:true,settings:Some(settings.clone())}).collect();
+    std::fs::write(&request,serde_json::to_vec(&rack).unwrap()).unwrap();
+    let app=env!("CARGO_BIN_EXE_rust-gpt-lmms");
+    assert!(std::process::Command::new(app).arg("--clap-rack-export").arg(&project).arg("pattern").arg(&request).arg(&output).status().unwrap().success());
+    let actual=hound::WavReader::open(&output).unwrap().samples::<i16>().collect::<Result<Vec<_>,_>>().unwrap();
+    let mut engine=LiveSequencer::new(p.clone(),Mode::Pattern,false).unwrap();engine.set_native_tracks(&[0,1]).unwrap();let mut expected=Vec::new();let mut n=0;
+    while let Some(mut frame)=engine.next_mix_frame(){
+        for track in [0,1]{let amp=(engine.native_notes_for(track).iter().map(|v|*v as f32/127.*0.25).sum::<f32>()*0.5).min(0.9);
+            let sample=if n%2==0{amp}else{-amp};frame.channels[track]=frame.channel_gain[track].map(|g|g*sample);}
+        n+=1;expected.extend(engine.finish_mix(frame).map(|v|(v.clamp(-1.,1.)*i16::MAX as f32).round()as i16));
+    }
+    assert_eq!(actual.len(),expected.len());assert!(actual.iter().zip(expected).all(|(a,b)|(*a as i32-b as i32).abs()<=1));
+    let stems=tmp.path().join("stems");std::fs::create_dir(&stems).unwrap();
+    assert!(std::process::Command::new(app).arg("--clap-stems").arg(&project).arg("pattern").arg(&request).arg(&stems).status().unwrap().success());
+    let mut q=p;for (i,t) in q.tracks.iter_mut().enumerate(){t.mute=i!=0;t.solo=false;}
+    let mut e=LiveSequencer::new(q,Mode::Pattern,false).unwrap();e.set_native_track(Some(0)).unwrap();let mut expected=Vec::new();let mut n=0;
+    while let Some(mut frame)=e.next_mix_frame(){let amp=(e.native_notes_for(0).iter().map(|v|*v as f32/127.*0.25).sum::<f32>()*0.5).min(0.9);let sample=if n%2==0{amp}else{-amp};n+=1;frame.channels[0]=frame.channel_gain[0].map(|g|g*sample);expected.extend(e.finish_mix(frame).map(|v|(v.clamp(-1.,1.)*i16::MAX as f32).round()as i16));}
+    let stem=stems.join("track-01.wav");let a=hound::WavReader::open(&stem).unwrap().samples::<i16>().collect::<Result<Vec<_>,_>>().unwrap();
+    assert_eq!(a.len(),expected.len());assert!(a.iter().zip(expected).all(|(a,b)|(*a as i32-b as i32).abs()<=1));
+    assert_eq!(std::fs::read_dir(&stems).unwrap().count(),rust_gpt_lmms::TRACKS);
+    let before=std::fs::read(&stem).unwrap();assert!(!std::process::Command::new(app).arg("--clap-stems").arg(&project).arg("pattern").arg(&request).arg(&stems).status().unwrap().success());assert_eq!(std::fs::read(stem).unwrap(),before);
+}

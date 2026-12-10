@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0-rc.16 — native instrument rack and stems
+- Independent native instrument key gates across channel targets.
+- Trusted native instrument state and parameter presets, inactive parameter flush.
+- Plugin-inclusive track stems, staged rendering and atomic no-clobber publication.
+- Two-instrument, preset and stem sample regression tests.
+
+
 ## 1.0.0-rc.15 — native instrument full mix
 - Persistent instrument blocks shared by playback and latency-aligned rack export.
 - Direct MIDI and virtual keyboard note input during playback; held-note cleanup.

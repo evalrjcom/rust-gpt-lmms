@@ -495,7 +495,7 @@ pub const MAX_INSERTS:usize=4;
 pub fn validate_rack(rack:&[RackSpec])->Result<(),String>{
     if rack.len()>MAX_INSERTS{return Err("Maximum four native inserts".into());}
     let mut seen=std::collections::HashSet::new();
-    for x in rack{if (x.instrument&&(x.track.is_none()||x.settings.is_some()))||x.track.is_some_and(|i|i>=super::TRACKS)||!seen.insert(x.track){return Err("Invalid or duplicate insert target".into());}if let Some(s)=&x.settings{s.validate()?;}}
+    for x in rack{if (x.instrument&&(x.track.is_none()||x.settings.as_ref().is_some_and(|s|s.wet!=1.)))||x.track.is_some_and(|i|i>=super::TRACKS)||!seen.insert(x.track){return Err("Invalid or duplicate insert target".into());}if let Some(s)=&x.settings{s.validate()?;}}
     Ok(())
 }
 // Aligned float stream used for each offline pass. Memory scales with latency,
@@ -596,18 +596,43 @@ pub fn read_note_block(r:&mut impl std::io::Read,events:&mut Vec<clap_event_note
 /// # Safety
 /// Trusted native worker only; persistent stereo instrument, default state.
 pub unsafe fn stream_instrument(path:&Path,index:u32,reader:&mut impl std::io::Read,writer:&mut impl std::io::Write)->Result<(),String>{
-    instrument_blocks(path,index,|delay,previous,events|{
+    stream_instrument_settings(path,index,None,reader,writer)
+}
+/// # Safety
+/// Trusted native library only, inside the isolated worker.
+pub unsafe fn stream_instrument_settings(path:&Path,index:u32,settings:Option<&Settings>,reader:&mut impl std::io::Read,writer:&mut impl std::io::Write)->Result<(),String>{
+    instrument_blocks(path,index,settings,|delay,previous,events|{
         if let Some(block)=previous{write_block(writer,block).map_err(|e|e.to_string())?;}
         else{writer.write_all(b"RGM1").and_then(|_|writer.write_all(&(delay as u32).to_le_bytes())).and_then(|_|writer.flush()).map_err(|e|e.to_string())?;}
         read_note_block(reader,events)
     })
 }
-unsafe fn instrument_blocks(path:&Path,index:u32,mut next:impl FnMut(usize,Option<&StreamBlock>,&mut Vec<clap_event_note>)->Result<bool,String>)->Result<(),String>{
+unsafe fn instrument_blocks(path:&Path,index:u32,settings:Option<&Settings>,mut next:impl FnMut(usize,Option<&StreamBlock>,&mut Vec<clap_event_note>)->Result<bool,String>)->Result<(),String>{
     let entry=Entry::open(path)?;let factory=entry.factory()?;
     let d=list(factory)?.into_iter().find(|d|d.index==index).ok_or("Plugin index unavailable")?;
     let mut requests=Requests{restart:AtomicBool::new(false),callback:AtomicBool::new(false)};
     let host=host_for(&mut requests);let mut instance=instance_for(factory,&host,&d.id)?;
-    let p=instance.raw;let raw=&*p;validate_instrument(p)?;
+    let p=instance.raw;let raw=&*p;
+    // Parameter flush occurs while inactive, on the plugin's main thread.
+    // Native state is restored before parameters and before activation.
+    if let Some(s)=settings{
+        s.validate()?;if s.plugin_id!=d.id||s.wet!=1.{return Err("Instrument preset identity or wet value mismatch".into());}
+        if let Some(state)=&s.native_state{load_state(p,state)?;}
+        let info=parameter_info(p)?;let mut values=Vec::new();
+        for &(id,v) in &s.values{
+            let (meta,cookie)=info.iter().find(|(x,_)|x.id==id).ok_or("Unknown instrument parameter")?;
+            if v<meta.min||v>meta.max||(meta.stepped&&v.fract()!=0.){return Err("Instrument parameter out of range".into());}
+            values.push(clap_event_param_value{header:clap_event_header{size:std::mem::size_of::<clap_event_param_value>()as u32,time:0,space_id:CLAP_CORE_EVENT_SPACE_ID,type_:CLAP_EVENT_PARAM_VALUE,flags:0},param_id:id,cookie:*cookie,note_id:-1,port_index:-1,channel:-1,key:-1,value:v});
+        }
+        if !values.is_empty(){
+            let ext=raw.get_extension.ok_or("Missing extension API")?;
+            let params=(ext(p,b"clap.params\0".as_ptr().cast())as *const clap_plugin_params).as_ref().ok_or("Missing instrument parameters")?;
+            let input=clap_input_events{ctx:(&mut values as *mut Vec<clap_event_param_value>).cast(),size:Some(event_count),get:Some(event_get)};
+            let output=clap_output_events{ctx:ptr::null_mut(),try_push:Some(event_push)};
+            params.flush.ok_or("Instrument lacks parameter flush")?(p,&input,&output);
+        }
+    }
+    validate_instrument(p)?;
     if raw.deactivate.is_none()||raw.stop_processing.is_none(){return Err("Incomplete lifecycle".into());}
     if !raw.activate.ok_or("Missing activation")?(p,super::RATE as f64,1,BLOCK as u32){return Err("Instrument activation failed".into());}instance.active=true;
     let delay=latency(p)?;
@@ -638,7 +663,7 @@ unsafe fn instrument_aligned(spec:&RackSpec,engine:&mut super::LiveSequencer,tra
     engine.set_native_track(Some(track))?;
     let mut gains=std::collections::VecDeque::<[f32;2]>::with_capacity(MAX_LATENCY+BLOCK*2);
     let mut previous_keys=[0u8;128];let(mut ended,mut actual,mut submitted,mut processed,mut written)=(false,0usize,0usize,0usize,0usize);
-    instrument_blocks(&spec.path,spec.index,|delay,previous,events|{
+    instrument_blocks(&spec.path,spec.index,spec.settings.as_ref(),|delay,previous,events|{
         if let Some(block)=previous{for &frame in block{
             if processed>=delay&&processed-delay<actual{
                 let gain=gains.pop_front().ok_or("Instrument gain alignment underflow")?;
@@ -649,7 +674,7 @@ unsafe fn instrument_aligned(spec:&RackSpec,engine:&mut super::LiveSequencer,tra
         let mut real=0;
         for i in 0..BLOCK{
             let notes=if !ended{match engine.next_mix_frame(){
-                Some(f)=>{gains.push_back(f.channel_gain[track]);actual+=1;real+=1;engine.native_notes()},
+                Some(f)=>{gains.push_back(f.channel_gain[track]);actual+=1;real+=1;engine.native_notes_for(track)},
                 None=>{ended=true;[0;128]}
             }}else{[0;128]};
             for(key,&v)in notes.iter().enumerate(){let old=previous_keys[key];if v!=old{
@@ -663,4 +688,33 @@ unsafe fn instrument_aligned(spec:&RackSpec,engine:&mut super::LiveSequencer,tra
         submitted+=BLOCK;Ok(true)
     })?;
     if written!=actual||!gains.is_empty(){return Err("Instrument render duration mismatch".into());}Ok(())
+}
+
+/// # Safety
+/// Trusted native rack only. Render all stems to a private staging directory
+/// before publishing any files. A destination collision is never overwritten.
+/// Master insert is intentionally excluded from track-isolated stems.
+pub unsafe fn export_native_stems(dir:&Path,p:&super::Project,mode:super::Mode,rack:&[RackSpec])->Result<Vec<std::path::PathBuf>,String>{
+    validate_rack(rack)?;p.validate()?;
+    if !dir.is_dir(){return Err("Stem destination is not a directory".into());}
+    let paths:Vec<_>=(0..super::TRACKS).map(|i|dir.join(format!("track-{:02}.wav",i+1))).collect();
+    if let Some(path)=paths.iter().find(|p|p.exists()){return Err(format!("Refusing to overwrite {}",path.display()));}
+    let stage=tempfile::tempdir_in(dir).map_err(|e|e.to_string())?;
+    let solo=p.tracks.iter().any(|t|t.solo&&!t.mute);
+    for (i,path) in paths.iter().enumerate(){
+        let mut q=p.clone();for(j,t)in q.tracks.iter_mut().enumerate(){t.mute=t.mute||i!=j||(solo&&!t.solo);t.solo=false;}
+        let selected:Vec<_>=rack.iter().filter(|s|s.track==Some(i)).cloned().collect();
+        let out=stage.path().join(path.file_name().ok_or("Invalid stem filename")?);
+        if selected.is_empty(){super::export_wav(&out,&q,mode)?;}else{export_rack(&q,mode,&selected,&out)?;}
+    }
+    let mut installed=Vec::new();
+    for path in &paths{
+        let src=stage.path().join(path.file_name().unwrap());
+        // Same-volume hard link provides atomic no-clobber publication.
+        // On filesystems without links, abort safely instead of overwriting.
+        if let Err(e)=std::fs::hard_link(src,path){
+            for p in &installed{let _=std::fs::remove_file(p);}
+            return Err(format!("Stem publication failed (destination must support hard links): {e}"));
+        }installed.push(path.clone());
+    }Ok(paths)
 }

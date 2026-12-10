@@ -128,3 +128,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC29 editor correction
 - RC28 published: all processing passed, five of six editor tests passed. Add bounded VST3 host message attributes and change-only controller capture, require all six named editor lifecycle tests. Do not add unrelated features in lieu of physical release evidence.
+
+## RC30 consolidated cross-platform compatibility gate
+- RC29 all six independent Linux effect/instrument and editor lifecycle checks passed. RC30 extends the same mandatory qualification to Windows using the fixed official DISTRHO v1.7 win64 archive, and preserves platform-specific evidence with both release packages. Fix failures on RC30 without bumping the version. Once both platforms pass, do not invent new RCs for unrelated features: the outstanding physical acceptance gates require actual devices and clean-machine testing.

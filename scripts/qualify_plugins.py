@@ -131,7 +131,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
-    parser.add_argument("--plugin", nargs=3, action="append", metavar=("FORMAT", "ROLE", "PATH"), required=True)
+    parser.add_argument("--plugin", nargs=3, action="append", metavar=("FORMAT", "ROLE", "PATH"), default=[])
+    parser.add_argument("--dpf-root", type=Path, help="Extracted trusted DISTRHO v1.7 archive; select only the six named test configurations")
     parser.add_argument("--require-effects-both-formats", action="store_true")
     parser.add_argument("--require-instruments-both-formats", action="store_true")
     parser.add_argument("--test-gui", action="store_true")
@@ -139,6 +140,21 @@ def main():
     parser.add_argument("--require-all-editors", action="store_true")
     args = parser.parse_args()
     exe = args.exe.resolve(strict=True)
+    if args.dpf_root:
+        root = args.dpf_root.resolve(strict=True)
+        # Windows VST3 may be a bundle or a single binary. Prefer the
+        # outer bundle and never select its internal executable separately.
+        for name, role in (("3BandEQ", "effect"), ("MVerb", "effect"), ("Nekobi", "instrument")):
+            for kind in ("clap", "vst3"):
+                candidates = [p for p in root.rglob(f"{name}.{kind}")
+                              if not any(x.suffix.lower() == ".vst3" for x in p.parents if x != root)
+                              and (p.is_file() or (kind == "vst3" and p.is_dir()))
+                              and p.resolve().is_relative_to(root)]
+                if len(candidates) != 1:
+                    parser.error(f"expected one {name}.{kind} in official archive; found {len(candidates)}")
+                args.plugin.append((kind, role, str(candidates[0])))
+    if not args.plugin:
+        parser.error("provide --plugin or --dpf-root")
     if len(args.plugin) > 16:
         parser.error("maximum 16 explicitly selected plugins")
     results = []
@@ -161,8 +177,9 @@ def main():
     report = {"platform": platform.platform(), "commit": os.getenv("GITHUB_SHA"),
               "binary_sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
               "package_versions": os.getenv("RGM_QUALIFICATION_PACKAGES", "not supplied"),
+              "upstream_archive_sha256": os.getenv("RGM_QUALIFICATION_ARCHIVE_SHA256"),
               "results": results, "effect_gate": gates, "instrument_gate": instruments, "identity_collisions": collisions,
-              "physical_hardware_tested": False, "native_gui_tested": args.test_gui or args.require_editors_both_formats, "editor_gate": editors, "all_selected_editors_passed": all_editors}
+              "physical_hardware_tested": False, "native_gui_tested": args.test_gui or args.require_editors_both_formats or args.require_all_editors, "editor_gate": editors, "all_selected_editors_passed": all_editors}
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return 0 if (not args.require_effects_both_formats or all(gates.values())) and (not args.require_instruments_both_formats or all(instruments.values())) and (not args.require_editors_both_formats or all(editors.values())) and (not args.require_all_editors or all_editors) else 1

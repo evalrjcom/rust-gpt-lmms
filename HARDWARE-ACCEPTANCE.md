@@ -28,3 +28,5 @@ RC26: Linux CI tests separately packaged DISTRHO effects and instruments and sto
 RC28: independent GUI qualification attempts actual native window creation, event pumping, Apply, Cancel and captured preset processing under Linux Xvfb. It does not simulate arbitrary plugin parameter edits, qualify all plugins, or test Windows GUI or physical devices. Perform the remaining manual tests against the exact packaged commit.
 
 RC29 requires every named Linux plugin/format editor to pass automated lifecycle and preset processing before publication. This still does not validate physical audio/MIDI or actual Windows native GUI interactions.
+
+RC30 adds the same independent plugin lifecycle checks on Windows CI as Linux CI. Use the packaged `qualification/plugins.json` to verify the actual per-platform results. Do not substitute CI GUI lifecycle for manual native-editor gestures, physical audio and MIDI, long-duration real-time playback, or clean-machine installation. Record actual observations against the tested commit and package hash.

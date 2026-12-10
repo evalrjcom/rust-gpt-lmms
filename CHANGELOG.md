@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.30 — consolidated cross-platform qualification
+- Require all six independent processing and native editor/preset recall checks on Windows as well as Linux.
+- Use the fixed upstream DISTRHO v1.7 Windows x64 archive, log its SHA-256, and select only the named test plugins.
+- Include distinct platform-specific qualification reports in both packages.
+
+
 ## 1.0.0-rc.29 — VST3 messaging and strict native editor qualification
 - Host-created VST3 message/attribute objects with bounded payloads and ownership tests.
 - Preserve explicit edits without reapplying untouched controller parameters.

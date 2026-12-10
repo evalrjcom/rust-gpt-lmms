@@ -120,11 +120,29 @@ jobs:
             --plugin clap instrument "$clap_inst" \
             --plugin vst3 instrument /usr/lib/vst3/Nekobi.vst3 \
             --require-effects-both-formats --require-instruments-both-formats --require-editors-both-formats --require-all-editors
+      - name: Windows independent plugin and native GUI qualification
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Fixed official release and architecture; no third-party binaries
+          # are redistributed in our packages. Record the downloaded hash.
+          $url = 'https://github.com/DISTRHO/DPF-Plugins/releases/download/v1.7/DPF-Plugins-v1.7-win64.zip'
+          $archive = Join-Path $env:RUNNER_TEMP 'dpf-v1.7-win64.zip'
+          $root = Join-Path $env:RUNNER_TEMP 'dpf-v1.7-win64'
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          if ((Get-Item $archive).Length -ne 74524341) { throw 'Official release archive size changed; review source before running' }
+          $env:RGM_QUALIFICATION_ARCHIVE_SHA256 = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          $env:RGM_QUALIFICATION_PACKAGES = 'DISTRHO DPF-Plugins v1.7 win64 official release'
+          Expand-Archive -Path $archive -DestinationPath $root -Force
+          python scripts/qualify_plugins.py --exe target/release/rust-gpt-lmms.exe --report qualification/plugins.json --dpf-root $root --require-effects-both-formats --require-instruments-both-formats --require-editors-both-formats --require-all-editors
+          if ($LASTEXITCODE -ne 0) { throw "Windows independent plugin qualification failed: $LASTEXITCODE" }
       - name: Preserve independent plugin qualification evidence
-        if: always() && runner.os == 'Linux'
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: third-party-plugin-qualification
+          name: third-party-plugin-qualification-${{ matrix.os }}
           path: qualification/plugins.json
           if-no-files-found: warn
       - name: Package Windows
@@ -133,6 +151,8 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force package
           Copy-Item target/release/rust-gpt-lmms.exe,README.md,CHANGELOG.md,HARDWARE-ACCEPTANCE.md,Cargo.lock,scripts/qualify_plugins.py package/
+          New-Item -ItemType Directory -Force package/qualification | Out-Null
+          Copy-Item qualification/plugins.json package/qualification/
           Set-Content -Path package/BUILD-COMMIT.txt -Value $env:GITHUB_SHA
           Compress-Archive -Path package/* -DestinationPath rust-gpt-lmms-windows-x64.zip
       - name: Package Linux
@@ -146,7 +166,7 @@ jobs:
         run: |
           $dest = Join-Path $env:RUNNER_TEMP "rgm-package-check"
           Expand-Archive -Path rust-gpt-lmms-windows-x64.zip -DestinationPath $dest -Force
-          foreach ($name in @("rust-gpt-lmms.exe","README.md","CHANGELOG.md","HARDWARE-ACCEPTANCE.md","Cargo.lock","BUILD-COMMIT.txt","qualify_plugins.py")) {
+          foreach ($name in @("rust-gpt-lmms.exe","README.md","CHANGELOG.md","HARDWARE-ACCEPTANCE.md","Cargo.lock","BUILD-COMMIT.txt","qualify_plugins.py","qualification/plugins.json")) {
             if (-not (Test-Path (Join-Path $dest $name) -PathType Leaf)) { throw "Missing packaged file $name" }
           }
           if ((Get-Content (Join-Path $dest "BUILD-COMMIT.txt")).Trim() -ne $env:GITHUB_SHA) { throw "Package SHA mismatch" }

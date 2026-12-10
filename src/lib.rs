@@ -7,7 +7,8 @@ pub mod compose;
 
 pub const TRACKS: usize = 8;
 pub const STEPS: usize = 16;
-pub const BARS: usize = 8;
+pub const BARS: usize = 32;
+pub const PAGE_BARS: usize = 8;
 pub const PATTERNS: usize = 4;
 pub const PITCHES: usize = 24;
 pub const LOW_NOTE: u8 = 48;
@@ -42,17 +43,28 @@ impl Pattern {
             && self.velocities.iter().flatten().all(|&v| v <= 127)
     }
 }
+// Older project files stored eight bars. Pad them rather than rejecting them.
+fn bars_compat<'de,D:serde::Deserializer<'de>>(d:D)->Result<[bool;BARS],D::Error>{
+    let v=Vec::<bool>::deserialize(d)?;if v.len()>BARS{return Err(serde::de::Error::custom("Too many bars"));}
+    let mut a=[false;BARS];a[..v.len()].copy_from_slice(&v);Ok(a)
+}
+fn clips_compat<'de,D:serde::Deserializer<'de>>(d:D)->Result<[u8;BARS],D::Error>{
+    let v=Vec::<u8>::deserialize(d)?;if v.len()>BARS{return Err(serde::de::Error::custom("Too many clips"));}
+    let mut a=[0;BARS];a[..v.len()].copy_from_slice(&v);Ok(a)
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Track {
     pub voice: Voice,
     pub steps: [bool; STEPS],
     // Every cell is a sixteenth note. Each track has its own polyphonic pattern.
     pub notes: [[bool; STEPS]; PITCHES],
-    pub bars: [bool; BARS],
+    #[serde(deserialize_with="bars_compat")] pub bars: [bool; BARS],
     #[serde(default)] pub extra: [Pattern; PATTERNS - 1],
     #[serde(default)] pub lengths: [[u8; STEPS]; PITCHES],
     #[serde(default)] pub velocities: [[u8; STEPS]; PITCHES],
-    #[serde(default)] pub clip_patterns: [u8; BARS],
+    #[serde(default,deserialize_with="clips_compat")] pub clip_patterns: [u8; BARS],
+    #[serde(default)] pub gain_auto: [Option<f32>; BARS],
+    #[serde(default)] pub pan_auto: [Option<f32>; BARS],
     #[serde(default)] pub audio: Option<media::AudioClip>,
     #[serde(default)] pub synth: media::SynthSettings,
     pub gain: f32,
@@ -63,7 +75,7 @@ pub struct Track {
 impl Track {
     fn new(voice: Voice) -> Self {
         Self { voice, steps: [false; STEPS], notes: [[false; STEPS]; PITCHES],
-            bars: [false; BARS], extra: std::array::from_fn(|_| Pattern::default()), lengths: [[0; STEPS]; PITCHES], velocities: [[0; STEPS]; PITCHES], clip_patterns: [0; BARS], audio: None, synth: Default::default(), gain: 0.55, pan: 0.0, mute: false, solo: false }
+            bars: [false; BARS], extra: std::array::from_fn(|_| Pattern::default()), lengths: [[0; STEPS]; PITCHES], velocities: [[0; STEPS]; PITCHES], clip_patterns: [0; BARS], gain_auto:[None;BARS],pan_auto:[None;BARS], audio: None, synth: Default::default(), gain: 0.55, pan: 0.0, mute: false, solo: false }
     }
     pub fn pattern(&self, slot: usize) -> Pattern {
         if slot == 0 { Pattern { steps: self.steps, notes: self.notes, lengths: self.lengths, velocities: self.velocities } }
@@ -87,12 +99,14 @@ pub struct Project {
     pub master: f32,
     pub tracks: [Track; TRACKS],
     #[serde(default)] pub preview: u8,
+    #[serde(default)] pub swing:f32,
+    #[serde(default)] pub metronome:bool,
     // 0 = stopped; 1..=PATTERNS = requested clip. Latched by the engine on bar boundaries.
     #[serde(default)] pub session: [u8; TRACKS],
 }
 impl Default for Project {
     fn default() -> Self {
-        Self { version: 1, bpm: 120, master: 0.75, preview: 0, session: [0; TRACKS],
+        Self { version: 1, bpm: 120, master: 0.75, preview: 0, swing:0.,metronome:false, session: [0; TRACKS],
             tracks: std::array::from_fn(|i| Track::new(Voice::ALL[i])) }
     }
 }
@@ -126,9 +140,11 @@ impl Project {
         if self.version != 1 { return Err("Unsupported project version".into()); }
         if !(40..=240).contains(&self.bpm) { return Err("BPM must be 40–240".into()); }
         if !self.master.is_finite() || !(0.0..=1.0).contains(&self.master) { return Err("Invalid master gain".into()); }
+        if !self.swing.is_finite()||!(0.0..=0.45).contains(&self.swing){return Err("Invalid swing".into());}
         if self.preview as usize >= PATTERNS || self.session.iter().any(|&v| v as usize > PATTERNS) { return Err("Invalid pattern selection".into()); }
         for t in &self.tracks {
             t.synth.validate()?;
+            if t.gain_auto.iter().flatten().any(|v|!v.is_finite()||!(0.0..=1.0).contains(v))||t.pan_auto.iter().flatten().any(|v|!v.is_finite()||!(-1.0..=1.0).contains(v)){return Err("Invalid automation point".into());}
             if let Some(a) = &t.audio { a.validate()?; }
             if t.clip_patterns.iter().any(|&v| v as usize >= PATTERNS)
                 || !t.pattern(0).validate() || t.extra.iter().any(|p| !p.validate()) {
@@ -211,7 +227,8 @@ fn hit(voice: Voice, pitch: u8, seconds: f32, gate: f32, seed: &mut u32, synth: 
 // One rounded boundary per step avoids cumulative timing drift. Stereo mix is
 // deterministic and shared by playback and export; tails stop at the song boundary.
 pub fn render(p: &Project, mode: Mode) -> Result<Vec<f32>, String> {
-    let mut engine = LiveSequencer::new(p.clone(), mode, false)?;
+    let mut q=p.clone();q.metronome=false;
+    let mut engine = LiveSequencer::new(q, mode, false)?;
     let bars = if matches!(mode, Mode::Song) { p.song_bars() } else { 1 };
     let frames = (RATE as f64 * 60.0 / p.bpm as f64 * 4.0 * bars as f64).round() as usize;
     let mut out = Vec::with_capacity(frames * 2);
@@ -294,13 +311,15 @@ pub struct LiveSequencer {
     filters: [[f32; 2]; TRACKS],
     delay: Vec<[f32; 2]>,
     delay_pos: usize,
+    click_age:usize,
+    click_accent:bool,
 }
 impl LiveSequencer {
     pub fn new(project: Project, mode: Mode, looping: bool) -> Result<Self, String> {
         project.validate()?;
         let mut s = Self { project, mode, looping, next_step: 0, playing_step: None,
             remaining: 0, boundary: 0.0, frame: 0, voices: Vec::with_capacity(TRACKS * PITCHES * 6),
-            mix: [(0.0, 0.0); TRACKS], session: [0; TRACKS], peaks: [0.0; TRACKS], audio_pos: [None; TRACKS], audio_latched: std::array::from_fn(|_| None), filters: [[0.0; 2]; TRACKS], delay: vec![[0.0;2]; (RATE as usize * 3 / 10) * TRACKS], delay_pos: 0 };
+            mix: [(0.0, 0.0); TRACKS], session: [0; TRACKS], peaks: [0.0; TRACKS], audio_pos: [None; TRACKS], audio_latched: std::array::from_fn(|_| None), filters: [[0.0; 2]; TRACKS], delay: vec![[0.0;2]; (RATE as usize * 3 / 10) * TRACKS], delay_pos: 0,click_age:usize::MAX,click_accent:false };
         s.refresh_mix();
         Ok(s)
     }
@@ -316,9 +335,11 @@ impl LiveSequencer {
     fn refresh_mix(&mut self) {
         let solo = self.project.tracks.iter().any(|t| t.solo && !t.mute);
         for (i, t) in self.project.tracks.iter().enumerate() {
-            let angle = (t.pan + 1.0) * std::f32::consts::FRAC_PI_4;
+            let at=self.playing_step.unwrap_or(0)as f32/STEPS as f32;
+            let (gain,pan)=if matches!(self.mode,Mode::Song){(automation(&t.gain_auto,at,t.gain),automation(&t.pan_auto,at,t.pan))}else{(t.gain,t.pan)};
+            let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
             self.mix[i] = if t.mute || (solo && !t.solo) { (0.0, 0.0) }
-                else { (angle.cos() * t.gain, angle.sin() * t.gain) };
+                else { (angle.cos() * gain, angle.sin() * gain) };
         }
     }
     fn start_step(&mut self) -> bool {
@@ -332,10 +353,13 @@ impl LiveSequencer {
         let step = n % STEPS;
         let sp = RATE as f64 * 60.0 / self.project.bpm as f64 / 4.0;
         // Round absolute boundaries to prevent fractional-frame drift.
-        self.boundary += sp;
+        let swing=if step%2==0{1.0+self.project.swing as f64}else{1.0-self.project.swing as f64};
+        self.boundary += sp*swing;
         self.remaining = (self.boundary.round() as usize).saturating_sub(self.frame).max(1);
         self.playing_step = Some(n);
         self.next_step += 1;
+        self.refresh_mix();
+        if step%4==0{self.click_age=0;self.click_accent=step==0;}
         if step == 0 && matches!(self.mode, Mode::Session) { self.session = self.project.session; }
         for (i, t) in self.project.tracks.iter().enumerate() {
             if step == 0 && matches!(self.mode, Mode::Song) {
@@ -397,6 +421,10 @@ impl LiveSequencer {
             }
         }
         self.delay_pos = (self.delay_pos + 1) % (self.delay.len()/TRACKS);
+        if self.click_age < (RATE as usize/30) {
+            if self.project.metronome {let t=self.click_age as f32/RATE as f32;let hz=if self.click_accent{1800.}else{1200.};let click=(TAU*hz*t).sin()*(-t*130.).exp()*0.18;out[0]+=click;out[1]+=click;}
+            self.click_age+=1;
+        }
         self.remaining -= 1;
         self.frame += 1;
         let gain = self.project.master * 0.72;
@@ -507,4 +535,23 @@ pub fn audition(voice:Voice,pitch:u8,velocity:u8,synth:media::SynthSettings)->Ve
     for i in 0..(duration*RATE as f32)as usize {let x=hit(voice,pitch,i as f32/RATE as f32,gate,&mut seed,synth)*velocity as f32/127.*0.55;
         let a=if synth.cutoff>=0.999{1.}else{0.004+synth.cutoff*synth.cutoff*0.7};filter+=a*(x-filter);out.extend([filter,filter]);}
     out
+}
+
+/// Piecewise-linear automation between bar-start keyframes, evaluated at step boundaries.
+/// Before the first point the manual mixer value remains in force.
+pub fn automation(points:&[Option<f32>;BARS],at:f32,base:f32)->f32{
+    let i=(at.floor().max(0.)as usize).min(BARS-1);
+    let Some(a)=(0..=i).rev().find(|&j|points[j].is_some())else{return base;};
+    let v=points[a].unwrap();
+    if let Some(b)=((a+1)..BARS).find(|&j|points[j].is_some()){
+        let t=((at-a as f32)/(b-a)as f32).clamp(0.,1.);v+(points[b].unwrap()-v)*t
+    }else{v}
+}
+#[cfg(test)]
+mod arrangement_tests{
+    use super::*;
+    #[test]fn legacy_eight_bar_load(){let mut json=serde_json::to_value(Project::demo()).unwrap();for t in json["tracks"].as_array_mut().unwrap(){t["bars"].as_array_mut().unwrap().truncate(8);t["clip_patterns"].as_array_mut().unwrap().truncate(8);t.as_object_mut().unwrap().remove("gain_auto");t.as_object_mut().unwrap().remove("pan_auto");}let p:Project=serde_json::from_value(json).unwrap();assert!(p.validate().is_ok());assert!(p.tracks[0].bars[0]);assert!(!p.tracks[0].bars[31]);}
+    #[test]fn automation_points(){let mut a=[None;BARS];a[1]=Some(0.2);a[3]=Some(0.8);assert_eq!(automation(&a,0.5,0.9),0.9);assert!((automation(&a,2.,0.)-0.5).abs()<1e-6);assert_eq!(automation(&a,31.,0.),0.8);}
+    #[test]fn swing_preserves_duration(){let mut p=Project::default();p.swing=0.4;assert_eq!(render(&p,Mode::Pattern).unwrap().len(),RATE as usize*4);p.tracks[0].bars[31]=true;assert_eq!(p.song_bars(),32);}
+    #[test]fn metronome_not_exported(){let mut p=Project::default();p.metronome=true;let x=render(&p,Mode::Pattern).unwrap();assert!(x.iter().all(|&v|v==0.));let mut e=LiveSequencer::new(p,Mode::Pattern,false).unwrap();assert!((0..100).any(|_|e.next_frame().unwrap()[0].abs()>0.01));}
 }

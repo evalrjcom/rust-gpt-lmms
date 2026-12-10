@@ -11,6 +11,9 @@
 - Embedded WAV, trim, fade, one-shot sample instruments, ADSR, filter, delay, stems.
 - MIDI exchange and input, microphone capture, keyboard, chord templates, safer saves.
 
+## 0.6 implemented
+- 32-bar paged arrangement, gain/pan automation, swing, metronome, note-edge resize and drag preview.
+
 ## Next
 - Expandable tracks/timeline, multi-bar patterns, cross-track clip movement and copy, snap/zoom and selection.
 - REAPER-inspired WAV clips, recording, non-destructive trim/fades, take lanes and stem export.

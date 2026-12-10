@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0 — expanded arrangement and automation
+- 32-bar paged timeline, backward-compatible eight-bar project loading.
+- Gain and pan automation with interpolated bar keyframes, swing and metronome.
+- Piano roll note-edge resizing, drag previews and playhead chord detection.
+- Four new arrangement and transport tests.
+
+
 ## 0.5.0 — MIDI, recording, composition
 - Standard MIDI import/export, default MIDI input, note audition and quantized capture.
 - Pitch bend and CC1 audition control; on-screen keyboard.

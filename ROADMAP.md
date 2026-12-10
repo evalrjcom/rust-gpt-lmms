@@ -20,6 +20,9 @@
 ## 0.8 implemented
 - SF2 bank/preset browsing and embedded SoundFont synthesis; built-in EQ, compressor, reverb sends, two buses, master dynamics.
 
+## 0.9 implemented
+- 16 tracks, 16 patterns, 6 octaves, named tracks, full-song MIDI and partial LMMS project import.
+
 ## Next
 - Expandable tracks/timeline, multi-bar patterns, cross-track clip movement and copy, snap/zoom and selection.
 - REAPER-inspired WAV clips, recording, non-destructive trim/fades, take lanes and stem export.

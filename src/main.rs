@@ -2,7 +2,7 @@
 use fltk::{app, button::{Button, CheckButton}, dialog, draw, enums::{Align, Color, Event, Font, FrameType}, frame::Frame, menu::Choice, prelude::*, valuator::{HorValueSlider, ValueInput}, window::Window};
 mod devices;
 use rodio::{buffer::SamplesBuffer, OutputStream, OutputStreamHandle, Sink, Source};
-use rust_gpt_lmms::{Project, Voice, Mode, TRACKS, STEPS, BARS, PAGE_BARS, PATTERNS, PITCHES, LOW_NOTE, RATE, LiveSequencer, export_wav, media::{AudioClip, export_stems, AUDIO_SLOTS}};
+use rust_gpt_lmms::{Project, Voice, Mode, TRACKS, PAGE_TRACKS, STEPS, BARS, PAGE_BARS, PATTERNS, PAGE_PATTERNS, PITCHES, PAGE_PITCHES, LOW_NOTE, RATE, LiveSequencer, export_wav, media::{AudioClip, export_stems, AUDIO_SLOTS}};
 use std::{collections::HashMap, cell::RefCell, rc::Rc, path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}, time::Duration};
 
 const BG: u32 = 0x171c25;
@@ -18,13 +18,13 @@ fn text(s: &str,x: i32,y: i32,w: i32,h: i32,col: u32) {
     draw::draw_text2(s,x,y,w,h,Align::Left | Align::Inside);
 }
 #[derive(Clone, Copy)]
-enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8), Page(usize), Swing(f32), Metronome(bool), Auto(bool,usize,Option<f32>), ResizeNote(usize,usize,usize), AudioSlot(usize), Warp(usize), Fx(usize,f32), Bus(u8), MixerFx(usize,f32), SfLoad, SfRemove, SfPreset(usize), SfPage(i32) }
+enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8), Page(usize), Swing(f32), Metronome(bool), Auto(bool,usize,Option<f32>), ResizeNote(usize,usize,usize), AudioSlot(usize), Warp(usize), Fx(usize,f32), Bus(u8), MixerFx(usize,f32), SfLoad, SfRemove, SfPreset(usize), SfPage(i32), TrackPage(usize), PitchPage(usize), ImportSongMidi, ImportLmms, RenameTrack }
 struct State {
     p: Project, selected: usize, playhead: Arc<AtomicUsize>,
     undo: Vec<Project>, redo: Vec<Project>,
-    view: usize, note_length: u8, velocity: u8, midi_record: bool, key:usize, recording:bool, page:usize, audio_slot:usize, sf_page:usize, drag_ghost:Option<(usize,usize,usize)>, meters: Arc<[AtomicUsize; TRACKS]>, active: Arc<[AtomicUsize; TRACKS]>,
+    view: usize, note_length: u8, velocity: u8, midi_record: bool, key:usize, recording:bool, page:usize, audio_slot:usize, sf_page:usize, track_page:usize,pitch_page:usize, drag_ghost:Option<(usize,usize,usize)>, meters: Arc<[AtomicUsize; TRACKS]>, active: Arc<[AtomicUsize; TRACKS]>,
 }
-type SharedProject = Arc<Mutex<(u64, Project)>>;
+type SharedProject = Arc<Mutex<(u64, Arc<Project>)>>;
 struct LiveSource {
     engine: LiveSequencer, shared: SharedProject, revision: u64,
     phase: usize, right: f32, frames: usize, position: Arc<AtomicUsize>,
@@ -37,7 +37,7 @@ impl Iterator for LiveSource {
         if self.frames % 128 == 0 {
             // Audio callback never waits for the UI mutex.
             if let Ok(p) = self.shared.try_lock() {
-                if p.0 != self.revision && self.engine.update(p.1.clone()).is_ok() { self.revision = p.0; }
+                if p.0 != self.revision && self.engine.apply_snapshot(p.1.clone()).is_ok() { self.revision = p.0; }
             }
         }
         let Some([left, right]) = self.engine.next_frame() else {
@@ -77,7 +77,7 @@ impl Audio {
     }
     fn play(&mut self, shared: SharedProject, mode: Mode, looping: bool, meters: Arc<[AtomicUsize; TRACKS]>, active: Arc<[AtomicUsize; TRACKS]>) -> Result<Arc<AtomicUsize>,String> {
         let (revision, project) = shared.lock().map_err(|_| "Project lock poisoned".to_string())?.clone();
-        let engine = LiveSequencer::new(project, mode, looping)?;
+        let engine = LiveSequencer::from_shared(project, mode, looping)?;
         self.stop();
         let sink = Sink::try_new(&self.handle).map_err(|e| e.to_string())?;
         let position = Arc::new(AtomicUsize::new(0));
@@ -105,12 +105,12 @@ fn main() {
     let application = app::App::default().with_scheme(app::Scheme::Gtk);
     app::background(23,28,37); app::foreground(228,235,244); app::background2(35,43,56);
     let (s,r) = app::channel::<Msg>();
-    let state = Rc::new(RefCell::new(State { p: Project::demo(), selected: 0, playhead: Arc::new(AtomicUsize::new(0)), undo: Vec::new(), redo: Vec::new(), view: 0, note_length: 1, velocity: 100, midi_record:false,key:0,recording:false,page:0,audio_slot:0,sf_page:0,drag_ghost:None, meters: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))), active: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))) }));
-    let shared = Arc::new(Mutex::new((0_u64, Project::demo())));
+    let state = Rc::new(RefCell::new(State { p: Project::demo(), selected: 0, playhead: Arc::new(AtomicUsize::new(0)), undo: Vec::new(), redo: Vec::new(), view: 0, note_length: 1, velocity: 100, midi_record:false,key:0,recording:false,page:0,audio_slot:0,sf_page:0,track_page:0,pitch_page:1,drag_ghost:None, meters: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))), active: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))) }));
+    let shared = Arc::new(Mutex::new((0_u64, Arc::new(Project::demo()))));
     let mut audio = Audio::new().ok();
     let mut capture:Option<(usize,usize,devices::Capture)>=None;
     let mut midi_input:Option<midir::MidiInputConnection<()>>=None;
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — Hybrid Workstation 0.8");
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — Hybrid Workstation 0.9");
     win.set_color(c(BG));
     let _new = button(12,12,62,"New",s,Msg::New);
     let _demo = button(80,12,68,"Demo",s,Msg::Demo);
@@ -133,7 +133,7 @@ fn main() {
     let mut view = Choice::new(12,48,150,27,""); view.add_choice("Arrange - Piano|Session clips|Mixer|Audio editor|Instrument FX|MIDI - Record - Compose|Automation|SoundFont|Mixer FX"); view.set_value(0);
     let vs=state.clone(); view.set_callback(move |w| { vs.borrow_mut().view=w.value().max(0) as usize; });
     let _pattern_label=frame(173,48,67,27,"Pattern");
-    let mut pattern=Choice::new(242,48,82,27,""); pattern.add_choice("A|B|C|D"); pattern.set_value(0);
+    let mut pattern=Choice::new(242,48,82,27,""); pattern.add_choice("A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P"); pattern.set_value(0);
     pattern.set_callback(move |w| s.send(Msg::Pattern(w.value().max(0) as usize)));
     let _copy=button(334,46,116,"Copy to next",s,Msg::CopyPattern);
     let _lenlabel=frame(466,48,76,27,"Note steps");
@@ -149,7 +149,10 @@ fn main() {
     let _sw=frame(157,77,65,22,"Swing");
     let mut swing=HorValueSlider::new(225,77,150,22,"");swing.set_range(0.,0.45);swing.set_step(0.01,1);swing.set_callback(move|w|s.send(Msg::Swing(w.value()as f32)));
     let mut metro=CheckButton::new(390,77,130,22,"Metronome");metro.set_label_color(c(TEXT));metro.set_callback(move|w|s.send(Msg::Metronome(w.value())));
-    let _edit_hint=frame(530,77,570,22,"Drag note body to move; drag right edge to resize; right-click to erase");
+    let mut track_page=Choice::new(530,77,120,22,"");track_page.add_choice("Tracks 1–8|Tracks 9–16");track_page.set_value(0);track_page.set_callback(move|w|s.send(Msg::TrackPage(w.value().max(0)as usize)));
+    let mut pitch_page=Choice::new(658,77,110,22,"");pitch_page.add_choice("C1–B2|C3–B4|C5–B6");pitch_page.set_value(1);pitch_page.set_callback(move|w|s.send(Msg::PitchPage(w.value().max(0)as usize)));
+    let _rename=button(780,74,115,"Rename track",s,Msg::RenameTrack);
+    let _lmms=button(900,74,204,"Import LMMS project",s,Msg::ImportLmms);
     // Editors share the same bounded project model.
     let mut editor = Frame::new(12,100,1096,570,"");
     editor.set_frame(FrameType::NoBox);
@@ -160,7 +163,7 @@ fn main() {
         let Ok(model)=ds.try_borrow() else { return; };
         let p=&model.p;
         let position=model.playhead.load(Ordering::Relaxed).checked_sub(1);
-        let offset=model.page*PAGE_BARS;
+        let offset=model.page*PAGE_BARS;let toff=model.track_page*PAGE_TRACKS;let poff=model.pitch_page*PAGE_PITCHES;let boff=(p.preview as usize/PAGE_PATTERNS)*PAGE_PATTERNS;
         rect(x,y,f.w(),f.h(),BG);
         if model.view==7 {
             rect(x,y,1096,34,PANEL);text("SOUNDFONT INSTRUMENT  •  Select a track, load SF2, choose bank and program",x+10,y,1076,34,TEXT);
@@ -173,7 +176,7 @@ fn main() {
         }
         if model.view==8 {
             rect(x,y,1096,34,PANEL);text("MIXER FX  •  Channel EQ and compression  •  Two group buses  •  Shared reverb return",x+10,y,1076,34,TEXT);
-            let t=&p.tracks[model.selected];text(&format!("Channel {} — {}",model.selected+1,t.voice.name()),x+10,y+42,500,28,TEXT);
+            let t=&p.tracks[model.selected];text(&format!("Channel {} — {}",model.selected+1,t.label()),x+10,y+42,500,28,TEXT);
             for (i,(label,v)) in [("Bass +/-12 dB",(t.fx.bass+1.)/2.),("Treble +/-12 dB",(t.fx.treble+1.)/2.),("Compression",t.fx.compression),("Reverb send",t.fx.reverb_send)].into_iter().enumerate(){let yy=y+85+i as i32*55;text(label,x+10,yy,140,28,TEXT);rect(x+160,yy+9,340,12,LINE);rect(x+160,yy+9,(340.*v)as i32,12,BLUE);}
             for (i,label) in ["Direct","Bus A","Bus B"].into_iter().enumerate(){let xx=x+10+i as i32*165;rect(xx,y+315,155,35,if t.fx.bus as usize==i{0x35634f}else{LINE});text(label,xx+12,y+315,145,35,TEXT);}
             text("BUS AND MASTER PROCESSING",x+555,y+42,500,28,TEXT);
@@ -182,7 +185,7 @@ fn main() {
         }
         if model.view==6 {
             rect(x,y,1096,34,PANEL);text("AUTOMATION  •  Song mode  •  Left-click sets point, right-click removes  •  Select channel in arrangement or mixer",x+10,y,1076,34,TEXT);
-            let t=&p.tracks[model.selected];text(&format!("Track {} — {}",model.selected+1,t.voice.name()),x+10,y+39,1070,30,TEXT);
+            let t=&p.tracks[model.selected];text(&format!("Track {} — {}",model.selected+1,t.label()),x+10,y+39,1070,30,TEXT);
             for (lane,label,points,base) in [(0,"GAIN",&t.gain_auto,t.gain),(1,"PAN",&t.pan_auto,t.pan)]{
                 let yy=y+84+lane*225;text(label,x+10,yy,120,25,TEXT);
                 for b in 0..BARS{let xx=x+100+b as i32*30;rect(xx,yy+30,29,170,if b%4==0{0x344354}else{PANEL});
@@ -194,9 +197,9 @@ fn main() {
         }
         if model.view==5 {
             rect(x,y,1096,34,PANEL);text("MIDI  •  RECORDING  •  COMPOSITION",x+10,y,1076,34,TEXT);
-            let labels=["Import MIDI","Export MIDI","Connect MIDI input",if model.midi_record{"MIDI capture ON"}else{"MIDI capture OFF"},if model.recording{"Stop recording"}else{"Record microphone"}];
+            let labels=["Import MIDI pattern","Export MIDI","Connect MIDI input",if model.midi_record{"MIDI capture ON"}else{"MIDI capture OFF"},if model.recording{"Stop recording"}else{"Record microphone"}];
             for (i,n) in labels.into_iter().enumerate(){let xx=x+10+i as i32*215;rect(xx,y+50,205,48,if (i==3&&model.midi_record)||(i==4&&model.recording){0x8b5345}else{PANEL});text(n,xx+10,y+50,190,48,TEXT);}
-            text("MIDI import: first bar, selected pattern and melodic channel. Recording: default microphone, max 30 seconds.",x+10,y+110,1070,28,TEXT);
+            rect(x+10,y+110,200,32,0x365273);text("Import entire MIDI song",x+18,y+110,190,32,TEXT);text("Pattern import uses first bar. Recording: default microphone, max 30 seconds.",x+225,y+110,850,32,TEXT);
             text("Generate new eight-bar song (replaces current project; Undo restores it). Choose key, then style.",x+10,y+160,1070,30,TEXT);
             let names=["C","C#","D","Eb","E","F","F#","G","Ab","A","Bb","B"];
             for (i,n) in names.iter().enumerate(){let xx=x+10+i as i32*80;rect(xx,y+200,74,34,if model.key==i{0x35634f}else{LINE});text(n,xx+20,y+200,50,34,TEXT);}
@@ -204,13 +207,13 @@ fn main() {
             let pat=p.tracks[model.selected].pattern(p.preview as usize);
             text(&format!("Selected track {}  |  Chord at first beat: {}",model.selected+1,rust_gpt_lmms::compose::chord(&pat,0)),x+10,y+320,1070,30,TEXT);
             text("VIRTUAL KEYBOARD  •  Click to audition selected instrument",x+10,y+365,1070,30,TEXT);
-            for row in 0..PITCHES{let pitch=LOW_NOTE+row as u8;let xx=x+10+row as i32*44;let black=matches!(pitch%12,1|3|6|8|10);rect(xx,y+400,42,120,if black{0x303a47}else{0xd9e1e9});text(&format!("{}{}",names[(pitch%12)as usize],pitch/12-1),xx+4,y+480,39,30,if black{TEXT}else{BG});}
+            for row in 0..PAGE_PITCHES{let pitch=LOW_NOTE+(poff+row)as u8;let xx=x+10+row as i32*44;let black=matches!(pitch%12,1|3|6|8|10);rect(xx,y+400,42,120,if black{0x303a47}else{0xd9e1e9});text(&format!("{}{}",names[(pitch%12)as usize],pitch/12-1),xx+4,y+480,39,30,if black{TEXT}else{BG});}
             return;
         }
         if model.view==3 {
             rect(x,y,1096,34,PANEL);text("AUDIO EDITOR  •  Select track below; import WAV; click timeline to place  •  Song mode plays audio clips",x+10,y,1076,34,TEXT);
-            for i in 0..TRACKS {let yy=y+45+i as i32*44;let t=&p.tracks[i];
-                rect(x+4,yy,172,40,if i==model.selected{0x35634f}else{PANEL});text(&format!("{:02} {}",i+1,t.voice.name()),x+10,yy,165,40,TEXT);
+            for v in 0..PAGE_TRACKS {let i=toff+v;let yy=y+45+v as i32*44;let t=&p.tracks[i];
+                rect(x+4,yy,172,40,if i==model.selected{0x35634f}else{PANEL});text(&format!("{:02} {}",i+1,t.label()),x+10,yy,165,40,TEXT);
                 for b in 0..PAGE_BARS {rect(x+180+b as i32*113,yy,110,40,LINE);text(&(offset+b+1).to_string(),x+184+b as i32*113,yy,30,15,TEXT);}
                 for (slot,a) in t.clips(){let left=(a.start_bar as i32-offset as i32)*113;let total=(((a.frames()as f64/RATE as f64)/(240.0/p.bpm as f64)*113.)as i32).max(2);let start=left.max(0);let end=(left+total).min(904);
                     if end>start{let cy=yy+2+slot as i32*9;let colors=[0x356b73,0x596e97,0x816394,0x827443];rect(x+180+start,cy,end-start,8,colors[slot]);for px in start..end{let idx=((px-left)as usize*a.frames()/total as usize).min(a.frames()-1);let h=a.sample(idx).unwrap_or([0.,0.])[0].abs()*3.5;rect(x+180+px,cy+4-h as i32,1,(h*2.)as i32+1,GREEN);}}
@@ -228,17 +231,17 @@ fn main() {
         }
         if model.view==4 {
             rect(x,y,1096,34,PANEL);text("INSTRUMENT AND FX  •  Select channel in arrangement or mixer  •  Click sliders",x+10,y,1076,34,TEXT);
-            let t=&p.tracks[model.selected];let a=t.synth;text(&format!("Track {} — {}",model.selected+1,t.voice.name()),x+15,y+48,1000,32,TEXT);
+            let t=&p.tracks[model.selected];let a=t.synth;text(&format!("Track {} — {}",model.selected+1,t.label()),x+15,y+48,1000,32,TEXT);
             for (j,(label,value,max)) in [("Attack",a.attack,2.),("Decay",a.decay,2.),("Sustain",a.sustain,1.),("Release",a.release,2.),("Low-pass cutoff",a.cutoff,1.),("Delay mix",a.delay,1.)].into_iter().enumerate(){let yy=y+110+j as i32*65;text(label,x+15,yy,145,30,TEXT);rect(x+175,yy+10,780,12,LINE);rect(x+175,yy+10,(780.*value/max)as i32,12,GREEN);text(&format!("{:.3}",value),x+970,yy,90,30,TEXT);}
             return;
         }
         if model.view == 1 {
             rect(x,y,1096,34,PANEL); text("SESSION VIEW  •  Set transport to Session and Play  •  Launches quantize to next bar",x+10,y,1070,34,TEXT);
-            for i in 0..TRACKS {
-                let xx=x+8+i as i32*135;
-                text(p.tracks[i].voice.name(),xx,y+48,132,30,TEXT);
-                for slot in 0..PATTERNS {
-                    let yy=y+85+slot as i32*78;
+            for v in 0..PAGE_TRACKS {
+                let i=toff+v;let xx=x+8+v as i32*135;
+                text(p.tracks[i].label(),xx,y+48,132,30,TEXT);
+                for v in 0..PAGE_PATTERNS {
+                    let slot=boff+v;let yy=y+85+v as i32*78;
                     let pat=p.tracks[i].pattern(slot);
                     let content=pat.steps.iter().any(|&v|v)||pat.notes.iter().flatten().any(|&v|v);
                     let requested=p.session[i] as usize==slot+1;
@@ -249,15 +252,15 @@ fn main() {
                 }
                 rect(xx,y+402,128,34,LINE); text("STOP CLIP",xx+12,y+402,120,34,TEXT);
             }
-            for slot in 0..PATTERNS {let xx=x+8+slot as i32*135;rect(xx,y+465,128,42,0x395b74);text(&format!("LAUNCH SCENE {}",(b'A'+slot as u8) as char),xx+5,y+465,125,42,TEXT);}
+            for v in 0..PAGE_PATTERNS {let slot=boff+v;let xx=x+8+v as i32*135;rect(xx,y+465,128,42,0x395b74);text(&format!("LAUNCH SCENE {}",(b'A'+slot as u8) as char),xx+5,y+465,125,42,TEXT);}
             rect(x+548,y+465,128,42,LINE);text("STOP ALL",x+560,y+465,115,42,TEXT);
             return;
         }
         if model.view == 2 {
             rect(x,y,1096,34,PANEL); text("MIXER  •  Click / drag gain and pan  •  Live peak meters (pre-master)",x+10,y,1070,34,TEXT);
-            for i in 0..TRACKS {
-                let xx=x+8+i as i32*135; let t=&p.tracks[i];
-                rect(xx,y+44,128,495,PANEL); text(t.voice.name(),xx+5,y+48,120,30,TEXT);
+            for v in 0..PAGE_TRACKS {
+                let i=toff+v;let xx=x+8+v as i32*135; let t=&p.tracks[i];
+                rect(xx,y+44,128,495,PANEL); text(t.label(),xx+5,y+48,120,30,TEXT);
                 rect(xx+20,y+90,20,260,0x11151c);
                 let peak=if model.playhead.load(Ordering::Relaxed)>0 {model.meters[i].load(Ordering::Relaxed).min(1000) as i32} else {0};
                 for seg in 0..26 {if peak*26/1000>seg {rect(xx+23,y+340-seg*10,14,8,if seg>22 {0xe6a45c}else{GREEN});}}
@@ -276,10 +279,10 @@ fn main() {
         text("SONG EDITOR  •  Pattern placement",x+775,y,315,34,TEXT);
         for k in 0..STEPS { text(&(k+1).to_string(),x+180+k as i32*36,y+34,35,20,TEXT); }
         for k in 0..PAGE_BARS { text(&(offset+k+1).to_string(),x+780+k as i32*38,y+34,35,20,TEXT); }
-        for (i,t) in p.tracks.iter().enumerate() {
-            let yy=y+56+i as i32*25;
+        for (v,t) in p.tracks.iter().skip(toff).take(PAGE_TRACKS).enumerate() {
+            let i=toff+v;let yy=y+56+v as i32*25;
             rect(x+4,yy,164,23,if i==model.selected { 0x35634f } else { PANEL });
-            let label=format!("{:02}  {}{}{}",i+1,t.voice.name(),if t.mute {" [M]"} else {""},if t.solo {" [S]"} else {""});
+            let label=format!("{:02}  {}{}{}",i+1,t.label(),if t.mute {" [M]"} else {""},if t.solo {" [S]"} else {""});
             text(&label,x+12,yy,152,23,TEXT);
             let pat=t.pattern(p.preview as usize);
             for k in 0..STEPS {
@@ -288,7 +291,7 @@ fn main() {
             for k in 0..PAGE_BARS {
                 let b=offset+k;
                 let palette=[BLUE,0x83bc82,0xc19adf,0xe5b36a];
-                rect(x+780+k as i32*38,yy,34,22,if t.bars[b] {palette[t.clip_patterns[b] as usize]} else { LINE });
+                rect(x+780+k as i32*38,yy,34,22,if t.bars[b] {palette[t.clip_patterns[b] as usize%palette.len()]} else { LINE });
                 if t.bars[b] {text(&((b'A'+t.clip_patterns[b]) as char).to_string(),x+789+k as i32*38,yy,20,22,0x17212b);}
             }
         }
@@ -299,11 +302,11 @@ fn main() {
         let selected=&p.tracks[model.selected];
         let pat=selected.pattern(p.preview as usize);
         rect(x,y+266,1096,30,PANEL);
-        text(&format!("PIANO ROLL  •  Track {} / {}  •  C3–B4  •  1/16 grid",model.selected+1,selected.voice.name()),x+10,y+266,850,30,TEXT);
+        text(&format!("PIANO ROLL  •  Track {} / {}  •  1/16 grid",model.selected+1,selected.label()),x+10,y+266,850,30,TEXT);
         text(&format!("Chord: {}",rust_gpt_lmms::compose::chord(&pat,position.unwrap_or(0)%STEPS)),x+800,y+266,280,30,TEXT);
         let names=["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
-        for row in 0..PITCHES {
-            let pitch=LOW_NOTE+(PITCHES-1-row) as u8;
+        for row in 0..PAGE_PITCHES {
+            let pitch=LOW_NOTE+(poff+PAGE_PITCHES-1-row)as u8;
             let yy=y+300+row as i32*11;
             let black=matches!(pitch%12,1|3|6|8|10);
             rect(x+4,yy,75,10,if black { 0x11151c } else { 0x586574 });
@@ -320,14 +323,14 @@ fn main() {
                 }
             }
         }
-        if let Some((row,step,len))=model.drag_ghost{let yy=y+300+(PITCHES-1-row)as i32*11;rect(x+84+step as i32*63,yy,len.min(STEPS-step)as i32*63-2,10,0xf0c86b);}
+        if let Some((row,step,len))=model.drag_ghost.filter(|(row,_,_)|(poff..poff+PAGE_PITCHES).contains(row)){let yy=y+300+(poff+PAGE_PITCHES-1-row)as i32*11;rect(x+84+step as i32*63,yy,len.min(STEPS-step)as i32*63-2,10,0xf0c86b);}
     });
     let hs=state.clone();
     let mut drag: Option<(usize,usize,usize)> = None;
     let mut key_down:Option<u8>=None;
     editor.handle(move |f,e| {
         let x=app::event_x()-f.x(); let y=app::event_y()-f.y();
-        let (view,offset)={let z=hs.borrow();(z.view,z.page*PAGE_BARS)};
+        let (view,offset,toff,poff,boff)={let z=hs.borrow();(z.view,z.page*PAGE_BARS,z.track_page*PAGE_TRACKS,z.pitch_page*PAGE_PITCHES,(z.p.preview as usize/PAGE_PATTERNS)*PAGE_PATTERNS)};
         if view==7{
             if e!=Event::Push{return false;}if (10..602).contains(&x)&&(45..80).contains(&y){match (x-10)/148{0=>s.send(Msg::SfLoad),1=>s.send(Msg::SfRemove),2=>s.send(Msg::SfPage(-1)),3=>s.send(Msg::SfPage(1)),_=>{}}}
             else if (10..1090).contains(&x)&&(125..541).contains(&y){let st=hs.borrow();let t=&st.p.tracks[st.selected];if let Some(sf)=&t.sf{let page=st.sf_page.min(sf.presets().len().saturating_sub(1)/32);let i=((x-10)/540)as usize*16+((y-125)/26)as usize;s.send(Msg::SfPreset(page*32+i));}}
@@ -346,14 +349,15 @@ fn main() {
             if e==Event::Released{if let Some(k)=key_down.take(){s.send(Msg::Audition(k,0));}return true;}
             if e!=Event::Push{return false;}
             if (10..1085).contains(&x)&&(50..98).contains(&y){match (x-10)/215{0=>s.send(Msg::ImportMidi),1=>s.send(Msg::ExportMidi),2=>s.send(Msg::MidiConnect),3=>s.send(Msg::MidiRecord),4=>s.send(Msg::Capture),_=>{}}}
+            else if (10..210).contains(&x)&&(110..142).contains(&y){s.send(Msg::ImportSongMidi);}
             else if (10..970).contains(&x)&&(200..234).contains(&y){s.send(Msg::Key(((x-10)/80)as usize));}
             else if (10..730).contains(&x)&&(250..298).contains(&y){s.send(Msg::Generate(((x-10)/240)as usize));}
-            else if (10..1066).contains(&x)&&(400..520).contains(&y){let k=LOW_NOTE+((x-10)/44)as u8;key_down=Some(k);s.send(Msg::Audition(k,100));}
+            else if (10..1066).contains(&x)&&(400..520).contains(&y){let k=LOW_NOTE+(poff+((x-10)/44)as usize)as u8;key_down=Some(k);s.send(Msg::Audition(k,100));}
             return true;
         }
         if view==3 {
             if e!=Event::Push{return false;}
-            if (45..397).contains(&y) {let t=((y-45)/44)as usize;s.send(Msg::Select(t));if (180..1084).contains(&x){s.send(Msg::AudioBar(offset+((x-180)/113)as usize));}}
+            if (45..397).contains(&y) {let t=toff+((y-45)/44)as usize;s.send(Msg::Select(t));if (180..1084).contains(&x){s.send(Msg::AudioBar(offset+((x-180)/113)as usize));}}
             else if (665..1065).contains(&x)&&(402..432).contains(&y){s.send(Msg::AudioSlot(((x-665)/100)as usize));}
             else if (865..1077).contains(&x)&&(494..556).contains(&y){let i=((y-494)/31)*2+(x-865)/106;s.send(Msg::Warp([1,2,4,0][i as usize]));}
             else if (140..840).contains(&x)&&(440..536).contains(&y){let j=(y-440)/32;let v=(x-140)as f32/700.;s.send(if j==2{Msg::AudioFade((v*2000.)as u16)}else{Msg::AudioTrim(j==0,v)});}
@@ -368,16 +372,16 @@ fn main() {
         if view==1 {
             if e!=Event::Push {return false;}
             if (8..1088).contains(&x) && (85..397).contains(&y) {
-                let i=((x-8)/135) as usize; let slot=((y-85)/78) as usize;
+                let i=toff+((x-8)/135)as usize;let slot=boff+((y-85)/78)as usize;
                 s.send(Msg::Session(i,slot+1));
-            } else if (8..1088).contains(&x) && (402..436).contains(&y) {s.send(Msg::Session(((x-8)/135) as usize,0));}
-            else if (8..683).contains(&x) && (465..507).contains(&y) {let slot=((x-8)/135) as usize;s.send(Msg::Scene(if slot==4 {0}else{slot+1}));}
+            } else if (8..1088).contains(&x) && (402..436).contains(&y) {s.send(Msg::Session(toff+((x-8)/135) as usize,0));}
+            else if (8..683).contains(&x) && (465..507).contains(&y) {let slot=((x-8)/135) as usize;s.send(Msg::Scene(if slot==4 {0}else{boff+slot+1}));}
             return true;
         }
         if view==2 {
             if !matches!(e,Event::Push|Event::Drag) {return false;}
             if (8..1088).contains(&x) {
-                let i=((x-8)/135) as usize; let xx=(x-8)%135;
+                let i=toff+((x-8)/135)as usize;let xx=(x-8)%135;
                 if (90..350).contains(&y) && xx>=48 {s.send(Msg::MixerGain(i,(1.0-(y-90) as f32/250.).clamp(0.,1.)));}
                 else if (380..407).contains(&y) {s.send(Msg::MixerPan(i,((xx-12) as f32/48.-1.).clamp(-1.,1.)));}
                 else if e==Event::Push && (451..483).contains(&y) {s.send(if xx<64 {Msg::TrackMute(i)}else{Msg::TrackSolo(i)});}
@@ -386,18 +390,18 @@ fn main() {
         }
         if e==Event::Drag {
             if let Some((kind,a,b))=drag{
-                if (kind==1||kind==2)&&(300..564).contains(&y)&&(84..1092).contains(&x){let row=PITCHES-1-((y-300)/11)as usize;let step=((x-84)/63)as usize;let mut st=hs.borrow_mut();let pat=st.p.tracks[st.selected].pattern(st.p.preview as usize);let len=pat.lengths[a][b].max(1)as usize;st.drag_ghost=Some(if kind==2{(a,b,step.saturating_sub(b)+1)}else{(row,step,len)});}
+                if (kind==1||kind==2)&&(300..564).contains(&y)&&(84..1092).contains(&x){let row=poff+PAGE_PITCHES-1-((y-300)/11)as usize;let step=((x-84)/63)as usize;let mut st=hs.borrow_mut();let pat=st.p.tracks[st.selected].pattern(st.p.preview as usize);let len=pat.lengths[a][b].max(1)as usize;st.drag_ghost=Some(if kind==2{(a,b,step.saturating_sub(b)+1)}else{(row,step,len)});}
                 return true;
             }return false;
         }
         if e==Event::Released {
             hs.borrow_mut().drag_ghost=None;
             if let Some((kind,a,b))=drag.take() {
-                if kind==0 && (56..256).contains(&y) && (780..1084).contains(&x) && ((y-56)/25) as usize==a {
+                if kind==0 && (56..256).contains(&y) && (780..1084).contains(&x) && toff+((y-56)/25) as usize==a {
                     let to=offset+((x-780)/38) as usize;
                     if to==b {s.send(Msg::Bar(a,b));}else{s.send(Msg::MoveClip(a,b,to));}
                 } else if (kind==1||kind==2) && (300..564).contains(&y) && (84..1092).contains(&x) {
-                    let row=PITCHES-1-((y-300)/11) as usize; let step=((x-84)/63) as usize;
+                    let row=poff+PAGE_PITCHES-1-((y-300)/11) as usize; let step=((x-84)/63) as usize;
                     if kind==2{s.send(Msg::ResizeNote(a,b,step.saturating_sub(b)+1));}else if row==a && step==b {s.send(Msg::Note(a,b));}else{s.send(Msg::NoteDrag(a,b,row,step));}
                 }
                 return true;
@@ -407,7 +411,7 @@ fn main() {
         if e!=Event::Push {return false;}
         let right=app::event_mouse_button()==app::MouseButton::Right;
         if (56..256).contains(&y) {
-            let t=((y-56)/25) as usize;
+            let t=toff+((y-56)/25) as usize;
             if (4..168).contains(&x) {s.send(Msg::Select(t));}
             else if (180..756).contains(&x) {s.send(Msg::Step(t,((x-180)/36) as usize));}
             else if (780..1084).contains(&x) {
@@ -416,7 +420,7 @@ fn main() {
                 else {drag=Some((0,t,b));}
             }
         } else if (300..564).contains(&y) && (84..1092).contains(&x) {
-            let row=PITCHES-1-((y-300)/11) as usize; let step=((x-84)/63) as usize;
+            let row=poff+PAGE_PITCHES-1-((y-300)/11) as usize; let step=((x-84)/63) as usize;
             let model=hs.borrow(); let pat=model.p.tracks[model.selected].pattern(model.p.preview as usize);
             let hit=(0..=step).rev().find(|&k|pat.notes[row][k]&&k+pat.lengths[row][k].max(1)as usize>step);
             if right{if let Some(k)=hit{s.send(Msg::Note(row,k));}}
@@ -466,11 +470,11 @@ fn main() {
                     if let Some(a)=audio.as_mut() {a.stop();}
                     capture.take();st.recording=false;
                     st.p=if matches!(m,Msg::Demo) {Project::demo()} else {Project::default()};
-                    st.selected=0; st.playhead.store(0,Ordering::Relaxed); st.undo.clear(); st.redo.clear(); status.set_label("Project ready");
+                    st.selected=0;st.track_page=0;st.page=0; st.playhead.store(0,Ordering::Relaxed); st.undo.clear(); st.redo.clear(); status.set_label("Project ready");
                 }
                 Msg::Open => if let Some(path)=file(false,"*.rgm") {
                     match Project::load(&path) {
-                        Ok(p)=>{ if let Some(a)=audio.as_mut(){a.stop();} capture.take();st.recording=false; st.p=p; st.selected=0; st.playhead.store(0,Ordering::Relaxed); st.undo.clear(); st.redo.clear(); status.set_label("Project loaded"); }
+                        Ok(p)=>{ if let Some(a)=audio.as_mut(){a.stop();} capture.take();st.recording=false; st.p=p; st.selected=0;st.track_page=0;st.page=0; st.playhead.store(0,Ordering::Relaxed); st.undo.clear(); st.redo.clear(); status.set_label("Project loaded"); }
                         Err(e)=>status.set_label(&format!("Open failed: {e}")),
                     }
                 },
@@ -507,6 +511,11 @@ fn main() {
                 Msg::SfRemove=>{if st.p.tracks[t].sf.take().is_some(){if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);dirty=true;}}
                 Msg::SfPreset(i)=>if let Some(sf)=st.p.tracks[t].sf.as_mut(){match sf.select(i){Ok(())=>{if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);dirty=true;},Err(e)=>status.set_label(&e)}},
                 Msg::SfPage(v)=>{let count=st.p.tracks[t].sf.as_ref().map_or(0,|sf|sf.presets().len());st.sf_page=(st.sf_page as i32+v).max(0)as usize;st.sf_page=st.sf_page.min(count.saturating_sub(1)/32);}
+                Msg::TrackPage(p)=>{st.track_page=p.min(TRACKS/PAGE_TRACKS-1);st.selected=st.track_page*PAGE_TRACKS;st.sf_page=0;}
+                Msg::PitchPage(p)=>st.pitch_page=p.min(PITCHES/PAGE_PITCHES-1),
+                Msg::RenameTrack=>if let Some(name)=dialog::input_default("Track name",st.p.tracks[t].label()){st.p.tracks[t].name=name.chars().take(80).collect();dirty=true;},
+                Msg::ImportSongMidi=>if let Some(path)=file(false,"*.mid"){match rust_gpt_lmms::midi::import_song(&path){Ok((p,r))=>{if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);st.p=p;st.selected=0;st.track_page=0;st.page=0;dirty=true;status.set_label(&format!("MIDI: {} notes, {} tracks; {} ignored, {} dropped bars",r.notes,r.tracks,r.ignored,r.dropped_bars));},Err(e)=>status.set_label(&e)}},
+                Msg::ImportLmms=>if let Some(path)=file(false,"*.mmp\t*.mmpz"){match rust_gpt_lmms::compatibility::import_lmms(&path){Ok((p,r))=>{if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);st.p=p;st.selected=0;st.track_page=0;st.page=0;dirty=true;status.set_label(&format!("LMMS: {} notes, {} tracks; {} skipped, {} dropped bars",r.notes,r.tracks,r.skipped,r.dropped_bars));},Err(e)=>status.set_label(&e)}},
                 Msg::Page(p)=>st.page=p.min(BARS/PAGE_BARS-1),
                 Msg::Swing(v)=>{st.p.swing=v;dirty=true;}
                 Msg::Metronome(v)=>{st.p.metronome=v;dirty=true;}
@@ -570,13 +579,13 @@ fn main() {
             if dirty {
                 if st.undo.len() >= 64 { st.undo.remove(0); }
                 st.undo.push(before); st.redo.clear();
-                status.set_label("Edited • Playback updates live; save to keep changes.");
+                if !matches!(m,Msg::ImportSongMidi|Msg::ImportLmms|Msg::ImportMidi){status.set_label("Edited • Playback updates live; save to keep changes.");}
             }
             if dirty || matches!(m,Msg::Undo|Msg::Redo|Msg::New|Msg::Demo|Msg::Open) {
-                if let Ok(mut p)=shared.lock() {p.0=p.0.wrapping_add(1);p.1=st.p.clone();}
+                if let Ok(mut p)=shared.lock() {p.0=p.0.wrapping_add(1);p.1=Arc::new(st.p.clone());}
             }
             refresh(&st,&mut selected,&mut voice,&mut gain,&mut pan,&mut mute,&mut solo,&mut bpm,&mut master);
-            pattern.set_value(st.p.preview as i32);page.set_value(st.page as i32);swing.set_value(st.p.swing as f64);metro.set_value(st.p.metronome);
+            pattern.set_value(st.p.preview as i32);page.set_value(st.page as i32);track_page.set_value(st.track_page as i32);pitch_page.set_value(st.pitch_page as i32);swing.set_value(st.p.swing as f64);metro.set_value(st.p.metronome);
             drop(st); editor.redraw();
         }
     }

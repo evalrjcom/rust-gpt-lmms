@@ -6,14 +6,20 @@ pub mod midi;
 pub mod compose;
 pub mod fx;
 pub mod soundfont;
+pub mod compatibility;
 
-pub const TRACKS: usize = 8;
+pub const TRACKS: usize = 16;
+pub const PAGE_TRACKS: usize=8;
 pub const STEPS: usize = 16;
 pub const BARS: usize = 32;
 pub const PAGE_BARS: usize = 8;
-pub const PATTERNS: usize = 4;
-pub const PITCHES: usize = 24;
-pub const LOW_NOTE: u8 = 48;
+pub const PATTERNS: usize = 16;
+pub const PAGE_PATTERNS:usize=4;
+pub const PITCHES: usize = 72;
+pub const PAGE_PITCHES:usize=24;
+pub const LOW_NOTE: u8 = 24;
+pub const ROOT_NOTE:u8=48;
+pub const ROOT_ROW:usize=(ROOT_NOTE-LOW_NOTE)as usize;
 pub const RATE: u32 = 44100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -27,21 +33,34 @@ impl Voice {
     pub fn drum(self) -> bool { matches!(self, Self::Kick | Self::Snare | Self::Hat | Self::Clap) }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+fn empty_notes()->Vec<[bool;STEPS]>{vec![[false;STEPS];PITCHES]}
+fn empty_values()->Vec<[u8;STEPS]>{vec![[0;STEPS];PITCHES]}
+fn matrix_compat<'de,T:serde::Deserialize<'de>+Copy+Default,D:serde::Deserializer<'de>>(d:D)->Result<Vec<[T;STEPS]>,D::Error>{
+    let v=Vec::<[T;STEPS]>::deserialize(d)?;
+    if v.len()==PITCHES{return Ok(v);}
+    if v.len()==24{let mut a=vec![[T::default();STEPS];PITCHES];a[ROOT_ROW..ROOT_ROW+24].copy_from_slice(&v);return Ok(a);}
+    Err(serde::de::Error::custom("Invalid note matrix size"))
+}
+fn extra_compat<'de,D:serde::Deserializer<'de>>(d:D)->Result<[Pattern;PATTERNS-1],D::Error>{
+    let v=Vec::<Pattern>::deserialize(d)?;if v.len()>PATTERNS-1{return Err(serde::de::Error::custom("Too many patterns"));}
+    let mut it=v.into_iter();Ok(std::array::from_fn(|_|it.next().unwrap_or_default()))
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pattern {
     pub steps: [bool; STEPS],
-    pub notes: [[bool; STEPS]; PITCHES],
-    #[serde(default)]
-    pub lengths: [[u8; STEPS]; PITCHES],
-    #[serde(default)]
-    pub velocities: [[u8; STEPS]; PITCHES],
+    #[serde(deserialize_with="matrix_compat")] pub notes: Vec<[bool;STEPS]>,
+    #[serde(default="empty_values",deserialize_with="matrix_compat")]
+    pub lengths: Vec<[u8;STEPS]>,
+    #[serde(default="empty_values",deserialize_with="matrix_compat")]
+    pub velocities: Vec<[u8;STEPS]>,
 }
 impl Default for Pattern {
-    fn default() -> Self { Self { steps: [false; STEPS], notes: [[false; STEPS]; PITCHES], lengths: [[0; STEPS]; PITCHES], velocities: [[0; STEPS]; PITCHES] } }
+    fn default() -> Self { Self { steps: [false; STEPS], notes: empty_notes(), lengths: empty_values(), velocities: empty_values() } }
 }
 impl Pattern {
+    pub fn is_empty(&self)->bool{!self.steps.iter().any(|&v|v)&&!self.notes.iter().flatten().any(|&v|v)}
     fn validate(&self) -> bool {
-        self.lengths.iter().flatten().all(|&v| v <= STEPS as u8)
+        self.notes.len()==PITCHES&&self.lengths.len()==PITCHES&&self.velocities.len()==PITCHES&&self.lengths.iter().flatten().all(|&v| v <= STEPS as u8)
             && self.velocities.iter().flatten().all(|&v| v <= 127)
     }
 }
@@ -57,13 +76,14 @@ fn clips_compat<'de,D:serde::Deserializer<'de>>(d:D)->Result<[u8;BARS],D::Error>
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Track {
     pub voice: Voice,
+    #[serde(default)] pub name:String,
     pub steps: [bool; STEPS],
     // Every cell is a sixteenth note. Each track has its own polyphonic pattern.
-    pub notes: [[bool; STEPS]; PITCHES],
+    #[serde(deserialize_with="matrix_compat")] pub notes: Vec<[bool;STEPS]>,
     #[serde(deserialize_with="bars_compat")] pub bars: [bool; BARS],
-    #[serde(default)] pub extra: [Pattern; PATTERNS - 1],
-    #[serde(default)] pub lengths: [[u8; STEPS]; PITCHES],
-    #[serde(default)] pub velocities: [[u8; STEPS]; PITCHES],
+    #[serde(default,deserialize_with="extra_compat")] pub extra: [Pattern; PATTERNS - 1],
+    #[serde(default="empty_values",deserialize_with="matrix_compat")] pub lengths: Vec<[u8;STEPS]>,
+    #[serde(default="empty_values",deserialize_with="matrix_compat")] pub velocities: Vec<[u8;STEPS]>,
     #[serde(default,deserialize_with="clips_compat")] pub clip_patterns: [u8; BARS],
     #[serde(default)] pub gain_auto: [Option<f32>; BARS],
     #[serde(default)] pub pan_auto: [Option<f32>; BARS],
@@ -79,17 +99,19 @@ pub struct Track {
 }
 impl Track {
     fn new(voice: Voice) -> Self {
-        Self { voice, steps: [false; STEPS], notes: [[false; STEPS]; PITCHES],
-            bars: [false; BARS], extra: std::array::from_fn(|_| Pattern::default()), lengths: [[0; STEPS]; PITCHES], velocities: [[0; STEPS]; PITCHES], clip_patterns: [0; BARS], gain_auto:[None;BARS],pan_auto:[None;BARS], audio: None,audio_extra:std::array::from_fn(|_|None), synth: Default::default(),fx:Default::default(),sf:None, gain: 0.55, pan: 0.0, mute: false, solo: false }
+        Self { voice,name:String::new(), steps: [false; STEPS], notes: empty_notes(),
+            bars: [false; BARS], extra: std::array::from_fn(|_| Pattern::default()), lengths: empty_values(), velocities: empty_values(), clip_patterns: [0; BARS], gain_auto:[None;BARS],pan_auto:[None;BARS], audio: None,audio_extra:std::array::from_fn(|_|None), synth: Default::default(),fx:Default::default(),sf:None, gain: 0.55, pan: 0.0, mute: false, solo: false }
     }
     pub fn clip(&self,slot:usize)->Option<&media::AudioClip>{if slot==0{self.audio.as_ref()}else{self.audio_extra.get(slot-1).and_then(|x|x.as_ref())}}
     pub fn clip_mut(&mut self,slot:usize)->Option<&mut media::AudioClip>{if slot==0{self.audio.as_mut()}else{self.audio_extra.get_mut(slot-1).and_then(|x|x.as_mut())}}
     pub fn set_clip(&mut self,slot:usize,a:Option<media::AudioClip>){if slot==0{self.audio=a;}else if let Some(x)=self.audio_extra.get_mut(slot-1){*x=a;}}
     pub fn clips(&self)->impl Iterator<Item=(usize,&media::AudioClip)>{(0..media::AUDIO_SLOTS).filter_map(move|i|self.clip(i).map(|a|(i,a)))}
+    pub fn label(&self)->&str{if self.name.is_empty(){if let Some(sf)=&self.sf{&sf.preset_name}else{self.voice.name()}}else{&self.name}}
     pub fn pattern(&self, slot: usize) -> Pattern {
-        if slot == 0 { Pattern { steps: self.steps, notes: self.notes, lengths: self.lengths, velocities: self.velocities } }
+        if slot == 0 { Pattern { steps: self.steps, notes: self.notes.clone(), lengths: self.lengths.clone(), velocities: self.velocities.clone() } }
         else { self.extra[slot - 1].clone() }
     }
+    fn pattern_ref(&self,slot:usize)->(&[bool;STEPS],&[[bool;STEPS]],&[[u8;STEPS]],&[[u8;STEPS]]){if slot==0{(&self.steps,&self.notes,&self.lengths,&self.velocities)}else{let p=&self.extra[slot-1];(&p.steps,&p.notes,&p.lengths,&p.velocities)}}
     pub fn set_pattern(&mut self, slot: usize, p: Pattern) {
         if slot == 0 { self.steps = p.steps; self.notes = p.notes; self.lengths = p.lengths; self.velocities = p.velocities; }
         else { self.extra[slot - 1] = p; }
@@ -101,23 +123,28 @@ impl Track {
     }
 }
 
+fn tracks_compat<'de,D:serde::Deserializer<'de>>(d:D)->Result<[Track;TRACKS],D::Error>{
+    let v=Vec::<Track>::deserialize(d)?;if v.len()>TRACKS{return Err(serde::de::Error::custom("Too many tracks"));}
+    let mut it=v.into_iter();Ok(std::array::from_fn(|i|it.next().unwrap_or_else(||Track::new(Voice::ALL[i%Voice::ALL.len()]))))
+}
+fn session_compat<'de,D:serde::Deserializer<'de>>(d:D)->Result<[u8;TRACKS],D::Error>{let v=Vec::<u8>::deserialize(d)?;if v.len()>TRACKS{return Err(serde::de::Error::custom("Too many session tracks"));}let mut a=[0;TRACKS];a[..v.len()].copy_from_slice(&v);Ok(a)}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
     pub version: u32,
     pub bpm: u16,
     pub master: f32,
-    pub tracks: [Track; TRACKS],
+    #[serde(deserialize_with="tracks_compat")] pub tracks: [Track; TRACKS],
     #[serde(default)] pub preview: u8,
     #[serde(default)] pub swing:f32,
     #[serde(default)] pub metronome:bool,
     #[serde(default)] pub mixer:fx::MixerFx,
     // 0 = stopped; 1..=PATTERNS = requested clip. Latched by the engine on bar boundaries.
-    #[serde(default)] pub session: [u8; TRACKS],
+    #[serde(default,deserialize_with="session_compat")] pub session: [u8; TRACKS],
 }
 impl Default for Project {
     fn default() -> Self {
         Self { version: 1, bpm: 120, master: 0.75, preview: 0, swing:0.,metronome:false,mixer:Default::default(), session: [0; TRACKS],
-            tracks: std::array::from_fn(|i| Track::new(Voice::ALL[i])) }
+            tracks: std::array::from_fn(|i| Track::new(Voice::ALL[i%Voice::ALL.len()])) }
     }
 }
 impl Project {
@@ -129,10 +156,10 @@ impl Project {
         p.tracks[2].gain = 0.28;
         p.tracks[3].steps[12] = true;
         for (step, pitch) in [(0,0),(3,0),(6,7),(8,5),(11,3),(14,7)] {
-            p.tracks[4].notes[pitch][step] = true;
+            p.tracks[4].notes[ROOT_ROW+pitch][step] = true;
         }
         for step in [0, 8] {
-            for pitch in [12, 15, 19] { p.tracks[5].notes[pitch][step] = true; }
+            for pitch in [12, 15, 19] { p.tracks[5].notes[ROOT_ROW+pitch][step] = true; }
         }
         p.tracks[5].gain = 0.27;
         for b in 0..4 { for t in 0..6 { p.tracks[t].bars[b] = true; } }
@@ -140,7 +167,7 @@ impl Project {
             p.session[t] = 1;
             let mut variation = p.tracks[t].pattern(0);
             if t < 4 { variation.steps[15] = true; }
-            else { variation.notes[7][15] = true; }
+            else { variation.notes[ROOT_ROW+7][15] = true; }
             p.tracks[t].set_pattern(1, variation);
             p.tracks[t].clip_patterns[3] = 1;
         }
@@ -153,7 +180,7 @@ impl Project {
         if !self.swing.is_finite()||!(0.0..=0.45).contains(&self.swing){return Err("Invalid swing".into());}
         if self.preview as usize >= PATTERNS || self.session.iter().any(|&v| v as usize > PATTERNS) { return Err("Invalid pattern selection".into()); }
         for t in &self.tracks {
-            t.synth.validate()?;t.fx.validate()?;if let Some(sf)=&t.sf{sf.validate()?;}
+            if t.name.chars().count()>80{return Err("Track name exceeds 80 characters".into());}t.synth.validate()?;t.fx.validate()?;if let Some(sf)=&t.sf{sf.validate()?;}
             if t.gain_auto.iter().flatten().any(|v|!v.is_finite()||!(0.0..=1.0).contains(v))||t.pan_auto.iter().flatten().any(|v|!v.is_finite()||!(-1.0..=1.0).contains(v)){return Err("Invalid automation point".into());}
             for (_,a) in t.clips(){a.validate()?;}
             if t.clip_patterns.iter().any(|&v| v as usize >= PATTERNS)
@@ -167,7 +194,7 @@ impl Project {
         }
         self.mixer.validate()?;
         if self.tracks.iter().filter_map(|t|t.sf.as_ref()).map(|s|s.bytes.len()).sum::<usize>()>soundfont::MAX_SF_BYTES{return Err("Embedded SoundFont pool exceeds 64 MiB".into());}
-        if self.tracks.iter().flat_map(|t|t.clips()).map(|(_,a)|a.stored_frames()).sum::<usize>()>media::MAX_AUDIO_FRAMES*TRACKS{return Err("Project audio pool exceeds 240 seconds of stereo PCM".into());}
+        if self.tracks.iter().flat_map(|t|t.clips()).map(|(_,a)|a.stored_frames()).sum::<usize>()>media::MAX_AUDIO_FRAMES*8{return Err("Project audio pool exceeds 240 seconds of stereo PCM".into());}
         Ok(())
     }
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -309,7 +336,7 @@ struct ActiveVoice {
 }
 struct ActiveClip{track:usize,slot:usize,pitch:u8,pos:f64,speed:f64,velocity:f32,clip:media::AudioClip}
 pub struct LiveSequencer {
-    project: Project,
+    project: std::sync::Arc<Project>,
     mode: Mode,
     looping: bool,
     next_step: usize,
@@ -332,21 +359,27 @@ pub struct LiveSequencer {
 }
 impl LiveSequencer {
     pub fn new(project: Project, mode: Mode, looping: bool) -> Result<Self, String> {
+        let project=std::sync::Arc::new(project);
+        Self::from_shared(project,mode,looping)
+    }
+    pub fn from_shared(project:std::sync::Arc<Project>,mode:Mode,looping:bool)->Result<Self,String>{
         project.validate()?;
         let mut soundfonts=std::array::from_fn(|_|None);
         for (i,t) in project.tracks.iter().enumerate(){if let Some(inst)=&t.sf{soundfonts[i]=Some(soundfont::Playback::new(inst)?);}}
         let mut s = Self { project, mode, looping, next_step: 0, playing_step: None,
-            remaining: 0, boundary: 0.0, frame: 0, voices: Vec::with_capacity(TRACKS * PITCHES * 6),
+            remaining: 0, boundary: 0.0, frame: 0, voices: Vec::with_capacity(2048),
             mix: [(0.0, 0.0); TRACKS], session: [0; TRACKS], peaks: [0.0; TRACKS], audio_voices:Vec::with_capacity(128), filters: [[0.0; 2]; TRACKS], delay: vec![[0.0;2]; (RATE as usize * 3 / 10) * TRACKS], delay_pos: 0,click_age:usize::MAX,click_accent:false,rack:fx::Rack::new(),soundfonts };
         s.refresh_mix();
         Ok(s)
     }
     pub fn update(&mut self, project: Project) -> Result<(), String> {
         project.validate()?;
-        self.project = project;
-        self.refresh_mix();
-        Ok(())
+        self.update_shared(std::sync::Arc::new(project));Ok(())
     }
+    // GUI publishes immutable, already-validated snapshots. Do not deep-clone on the audio callback.
+    pub(crate) fn update_shared(&mut self,project:std::sync::Arc<Project>){self.project=project;self.refresh_mix();
+    }
+    pub fn apply_snapshot(&mut self,project:std::sync::Arc<Project>)->Result<(),String>{project.validate()?;self.update_shared(project);Ok(())}
     pub fn step(&self) -> Option<usize> { self.playing_step }
     pub fn session(&self) -> [u8; TRACKS] { self.session }
     pub fn take_peaks(&mut self) -> [f32; TRACKS] { std::mem::take(&mut self.peaks) }
@@ -394,21 +427,21 @@ impl LiveSequencer {
                 Mode::Song => { if !t.bars[bar] { continue; } t.clip_patterns[bar] as usize }
                 Mode::Session => { if self.session[i] == 0 { continue; } self.session[i] as usize - 1 }
             };
-            let pattern = t.pattern(slot);
+            let (steps,notes,lengths,velocities)=t.pattern_ref(slot);
             let has_sampler=t.clips().any(|(_,a)|a.sampler);
             for row in 0..PITCHES {
-                let triggered = (row == 0 && pattern.steps[step]) || (!t.voice.drum() && pattern.notes[row][step]);
+                let triggered = (row == ROOT_ROW && steps[step]) || (!t.voice.drum() && notes[row][step]);
                 if triggered && has_sampler {
-                    let pitch=LOW_NOTE+row as u8;let vel=pattern.velocities[row][step];let velocity=if vel==0{1.}else{vel as f32/127.};
-                    for (slot,a) in t.clips().filter(|(_,a)|a.sampler){self.audio_voices.retain(|v|v.track!=i||v.slot!=slot||v.pitch!=pitch);if self.audio_voices.len()==self.audio_voices.capacity(){self.audio_voices.remove(0);}self.audio_voices.push(ActiveClip{track:i,slot,pitch,pos:0.,speed:2.0_f64.powf(row as f64/12.),velocity,clip:a.clone()});}
+                    let pitch=LOW_NOTE+row as u8;let vel=velocities[row][step];let velocity=if vel==0{1.}else{vel as f32/127.};
+                    for (slot,a) in t.clips().filter(|(_,a)|a.sampler){self.audio_voices.retain(|v|v.track!=i||v.slot!=slot||v.pitch!=pitch);if self.audio_voices.len()==self.audio_voices.capacity(){self.audio_voices.remove(0);}self.audio_voices.push(ActiveClip{track:i,slot,pitch,pos:0.,speed:2.0_f64.powf((row as f64-ROOT_ROW as f64)/12.),velocity,clip:a.clone()});}
                 }
                 if triggered && !has_sampler {
-                    if let Some(sf)=self.soundfonts[i].as_mut(){let length=pattern.lengths[row][step].max(1).min((STEPS-step)as u8);let velocity=pattern.velocities[row][step];sf.note(row,if velocity==0{100}else{velocity},self.frame+(sp*(length as f64-0.15))as usize);continue;}
+                    if let Some(sf)=self.soundfonts[i].as_mut(){let length=lengths[row][step].max(1).min((STEPS-step)as u8);let velocity=velocities[row][step];sf.note(row,if velocity==0{100}else{velocity},self.frame+(sp*(length as f64-0.15))as usize);continue;}
                     let pitch = LOW_NOTE + row as u8;
-                    let length_steps = pattern.lengths[row][step].max(1).min((STEPS - step) as u8);
+                    let length_steps = lengths[row][step].max(1).min((STEPS - step) as u8);
                     let gate = (sp / RATE as f64 * (length_steps as f64 - 0.15)) as f32;
                     let length = ((if t.voice.drum() { 0.32 } else { gate + t.synth.release }) * RATE as f32) as usize;
-                    let vel = pattern.velocities[row][step];
+                    let vel = velocities[row][step];
                     let velocity = if vel == 0 { 1.0 } else { vel as f32 / 127.0 };
                     // Cap worst-case polyphony and steal oldest voices rather than allocate indefinitely.
                     if self.voices.len() == self.voices.capacity() { self.voices.remove(0); }
@@ -590,4 +623,14 @@ mod arrangement_tests{
 
 #[cfg(test)]mod multi_audio_tests{use super::*;
 #[test]fn multiple_clips_and_song_length(){let mut p=Project::default();let a=media::AudioClip::from_pcm("one".into(),vec![[10000,10000];1000],1).unwrap();let b=media::AudioClip::from_pcm("two".into(),vec![[10000,10000];1000],2).unwrap();p.tracks[0].set_clip(0,Some(a));p.tracks[0].set_clip(1,Some(b));assert_eq!(p.song_bars(),3);let x=render(&p,Mode::Song).unwrap();assert!(x[RATE as usize*4+500..RATE as usize*4+1000].iter().any(|v|v.abs()>0.01));assert!(x[RATE as usize*8+500..RATE as usize*8+1000].iter().any(|v|v.abs()>0.01));}
+}
+
+#[cfg(test)]mod expanded_tests{use super::*;
+#[test]fn old_pitch_track_pattern_migration(){
+    let mut v=serde_json::to_value(Project::demo()).unwrap();
+    v["tracks"].as_array_mut().unwrap().truncate(8);v["session"].as_array_mut().unwrap().truncate(8);
+    fn shrink(p:&mut serde_json::Value){for name in ["notes","lengths","velocities"]{let a=p[name].as_array_mut().unwrap();*a=a[ROOT_ROW..ROOT_ROW+24].to_vec();}}
+    for t in v["tracks"].as_array_mut().unwrap(){shrink(t);let a=t["extra"].as_array_mut().unwrap();a.truncate(3);for p in a{shrink(p);}}
+    let p:Project=serde_json::from_value(v).unwrap();assert!(p.validate().is_ok());assert!(p.tracks[4].notes[ROOT_ROW][0]);assert!(!p.tracks[4].notes[0][0]);assert_eq!(p.tracks.len(),16);assert!(p.tracks[15].pattern(15).is_empty());
+}
 }

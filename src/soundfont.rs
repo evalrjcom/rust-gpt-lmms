@@ -41,12 +41,12 @@ impl Instrument{
     }
     pub fn audition(&self,key:u8,velocity:u8)->Result<Vec<f32>,String>{let(mut s,ch)=self.synth()?;s.note_on(ch,key as i32,velocity as i32);let n=RATE as usize*2;let mut l=vec![0.;n];let mut r=vec![0.;n];let gate=RATE as usize*3/2;s.render(&mut l[..gate],&mut r[..gate]);s.note_off(ch,key as i32);s.render(&mut l[gate..],&mut r[gate..]);Ok(l.into_iter().zip(r).flat_map(|(a,b)|[a,b]).collect())}
 }
-pub struct Playback{ synth:Synthesizer,ch:i32,off:[Option<usize>;PITCHES] }
+pub struct Playback{ synth:Synthesizer,ch:i32,off:[Option<usize>;PITCHES],next_off:usize }
 impl Playback{
-    pub fn new(inst:&Instrument)->Result<Self,String>{let(synth,ch)=inst.synth()?;Ok(Self{synth,ch,off:[None;PITCHES]})}
-    pub fn note(&mut self,row:usize,velocity:u8,end:usize){let k=(LOW_NOTE as usize+row)as i32;if self.off[row].is_some(){self.synth.note_off(self.ch,k);}self.synth.note_on(self.ch,k,velocity as i32);self.off[row]=Some(end);}
+    pub fn new(inst:&Instrument)->Result<Self,String>{let(synth,ch)=inst.synth()?;Ok(Self{synth,ch,off:[None;PITCHES],next_off:usize::MAX})}
+    pub fn note(&mut self,row:usize,velocity:u8,end:usize){let k=(LOW_NOTE as usize+row)as i32;if self.off[row].is_some(){self.synth.note_off(self.ch,k);}self.synth.note_on(self.ch,k,velocity as i32);self.off[row]=Some(end);self.next_off=self.next_off.min(end);}
     pub fn frame(&mut self,frame:usize)->[f32;2]{
-        for(i,t)in self.off.iter_mut().enumerate(){if t.is_some_and(|end|end<=frame){self.synth.note_off(self.ch,(LOW_NOTE as usize+i)as i32);*t=None;}}
+        if frame>=self.next_off{self.next_off=usize::MAX;for(i,t)in self.off.iter_mut().enumerate(){if t.is_some_and(|end|end<=frame){self.synth.note_off(self.ch,(LOW_NOTE as usize+i)as i32);*t=None;}else if let Some(end)=*t{self.next_off=self.next_off.min(end);}}}
         let mut l=[0.];let mut r=[0.];self.synth.render(&mut l,&mut r);[l[0],r[0]]
     }
 }

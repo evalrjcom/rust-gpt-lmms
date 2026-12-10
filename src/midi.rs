@@ -33,9 +33,9 @@ fn vlq(mut n:u32,out:&mut Vec<u8>){let mut a=[0u8;5];let mut i=4;a[i]=(n&127)as 
 pub fn export(path:&Path,p:&Project,mode:Mode)->Result<(),String>{
     p.validate()?;let bars=if matches!(mode,Mode::Song){p.song_bars()}else{1};let mut events:Vec<(u32,[u8;3])>=Vec::new();
     let solo=p.tracks.iter().any(|t|t.solo&&!t.mute);
-    for(i,t)in p.tracks.iter().enumerate(){if t.mute||(solo&&!t.solo){continue;}let ch=if t.voice.drum(){9}else{i as u8};
+    for(i,t)in p.tracks.iter().enumerate(){if t.mute||(solo&&!t.solo){continue;}let ch=if t.voice.drum(){9}else{if i<9{i as u8}else{((i+1)%16)as u8}};
         for b in 0..bars{let slot=match mode{Mode::Pattern=>p.preview as usize,Mode::Song=>{if !t.bars[b]{continue;}t.clip_patterns[b]as usize},Mode::Session=>{if p.session[i]==0{continue;}p.session[i]as usize-1}};
-            let pat=t.pattern(slot);for s in 0..STEPS{for row in 0..PITCHES{if (row==0&&pat.steps[s])||(!t.voice.drum()&&pat.notes[row][s]){
+            let pat=t.pattern(slot);for s in 0..STEPS{for row in 0..PITCHES{if (row==ROOT_ROW&&pat.steps[s])||(!t.voice.drum()&&pat.notes[row][s]){
                 let k=if t.voice.drum(){match t.voice{Voice::Kick=>36,Voice::Snare=>38,Voice::Hat=>42,_=>39}}else{LOW_NOTE+row as u8};
                 let begin=((b*STEPS+s)*120)as u32;let len=pat.lengths[row][s].max(1).min((STEPS-s)as u8)as u32*120;let v=if pat.velocities[row][s]==0{100}else{pat.velocities[row][s]};
                 events.push((begin,[0x90|ch,k,v]));events.push((begin+len,[0x80|ch,k,0]));
@@ -54,4 +54,40 @@ mod tests{
 use super::*;
 #[test]fn round_trip(){let mut p=Project::default();p.tracks[4].notes[2][3]=true;p.tracks[4].lengths[2][3]=4;p.tracks[4].velocities[2][3]=75;let dir=tempfile::tempdir().unwrap();let path=dir.path().join("test.mid");export(&path,&p,Mode::Pattern).unwrap();let(q,r)=import_pattern(&path).unwrap();assert_eq!(r.notes,1);assert!(q.notes[2][3]);assert_eq!(q.lengths[2][3],4);assert_eq!(q.velocities[2][3],75);}
 #[test]fn malformed(){let dir=tempfile::tempdir().unwrap();let path=dir.path().join("bad.mid");std::fs::write(&path,b"bad").unwrap();assert!(import_pattern(&path).is_err());}
+}
+
+#[derive(Default,Debug)]
+pub struct SongReport{pub notes:usize,pub ignored:usize,pub tracks:usize,pub dropped_bars:usize}
+/// Map channel streams onto separate instrument tracks, split sustained notes
+/// at bar boundaries and deduplicate repeated patterns.
+pub fn import_song(path:&Path)->Result<(Project,SongReport),String>{
+    if std::fs::metadata(path).map_err(|e|e.to_string())?.len()>8*1024*1024{return Err("MIDI file exceeds 8 MiB".into());}
+    let bytes=std::fs::read(path).map_err(|e|e.to_string())?;let smf=Smf::parse(&bytes).map_err(|e|e.to_string())?;
+    if matches!(smf.header.format,midly::Format::Sequential){return Err("Sequential MIDI format 2 is unsupported".into());}
+    let ppq=match smf.header.timing{Timing::Metrical(x)=>x.as_int()as u64,_=>return Err("SMPTE timebase unsupported".into())};if ppq==0{return Err("Invalid MIDI timebase".into());}
+    let mut notes=Vec::<(usize,u8,u64,u64,u8)>::new();let mut bpm=None;
+    for track in &smf.tracks{let mut tick=0u64;let mut held=[[None::<(u64,u8)>;128];16];
+        for e in track{tick=tick.saturating_add(e.delta.as_int()as u64);if let TrackEventKind::Meta(midly::MetaMessage::Tempo(t))=e.kind{if bpm.is_none()&&t.as_int()>0{bpm=Some((60_000_000/t.as_int()).clamp(40,240)as u16);}}
+            if let TrackEventKind::Midi{channel,message}=e.kind{let ch=channel.as_int()as usize;let(k,v,on)=match message{MidiMessage::NoteOn{key,vel}=>(key.as_int(),vel.as_int(),vel.as_int()>0),MidiMessage::NoteOff{key,..}=>(key.as_int(),0,false),_=>continue};
+                if on{if let Some((s,v))=held[ch][k as usize].replace((tick,v)){notes.push((ch,k,s,tick,v));}}
+                else if let Some((s,v))=held[ch][k as usize].take(){notes.push((ch,k,s,tick,v));}
+                if notes.len()>100_000{return Err("MIDI note limit exceeded".into());}
+            }
+        }
+        for(ch,row)in held.into_iter().enumerate(){for(k,n)in row.into_iter().enumerate(){if let Some((s,v))=n{notes.push((ch,k as u8,s,s+ppq/4,v));}}}
+        if notes.len()>100_000{return Err("MIDI note limit exceeded".into());}
+    }
+    let mut p=Project::default();if let Some(b)=bpm{p.bpm=b;}let mut report=SongReport::default();let drums=notes.iter().any(|n|n.0==9);
+    let mut mapping=[None;16];let mut next=if drums{4}else{0};
+    for &(ch,_,_,_,_) in &notes{if ch!=9&&mapping[ch].is_none()&&next<TRACKS{mapping[ch]=Some(next);p.tracks[next].name=format!("MIDI channel {}",ch+1);p.tracks[next].voice=Voice::Sine;next+=1;}}
+    let mut bars:Vec<Vec<Pattern>>=(0..TRACKS).map(|_|vec![Pattern::default();BARS]).collect();
+    let q=|tick:u64|((tick.saturating_mul(4)+ppq/2)/ppq).min((BARS*STEPS)as u64)as usize;
+    for(ch,k,start,end,v)in notes{let s=q(start);let e=q(end).max(s+1).min(BARS*STEPS);if s>=BARS*STEPS{report.ignored+=1;continue;}
+        if ch==9{let i=match k{35|36=>0,38|40=>1,42|44|46=>2,39=>3,_=>{report.ignored+=1;continue;}};bars[i][s/STEPS].steps[s%STEPS]=true;report.notes+=1;continue;}
+        let Some(i)=mapping[ch]else{report.ignored+=1;continue;};if k<LOW_NOTE||k>=LOW_NOTE+PITCHES as u8{report.ignored+=1;continue;}let row=(k-LOW_NOTE)as usize;let mut at=s;
+        while at<e{let b=at/STEPS;let step=at%STEPS;let len=(e-at).min(STEPS-step);let p=&mut bars[i][b];p.notes[row][step]=true;p.lengths[row][step]=len as u8;p.velocities[row][step]=v;at+=len;}
+        report.notes+=1;
+    }
+    for (i,bar) in bars.into_iter().enumerate(){let (count,dropped)=super::compatibility::place_bars(&mut p.tracks[i],bar);if count>0{report.tracks+=1;p.session[i]=1;}report.dropped_bars+=dropped;}
+    p.validate()?;Ok((p,report))
 }

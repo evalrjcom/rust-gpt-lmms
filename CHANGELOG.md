@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.0 — expanded arrangement and interchange
+- 16 tracks, 16 patterns, 72 pitches and paged editors, track names.
+- Migration of old tracks, pattern banks and pitch matrices.
+- Whole-song MIDI import and bounded partial LMMS MMP/MMPZ import.
+- Immutable shared playback snapshots and optimized SoundFont note-off checks.
+
+
 ## 0.8.0 — SoundFont and mixer FX
 - RustySynth SF2 playback, bank/program browser, embedded SF2 media, note scheduling and audition.
 - Channel bass/treble EQ, compression, reverb send; two group buses and master dynamics.

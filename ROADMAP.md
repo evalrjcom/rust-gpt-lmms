@@ -86,3 +86,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC17 export responsiveness
 - Move all WAV/stem exports to a dedicated supervised worker with immutable snapshot, elapsed time, explicit cancellation, parent-owned staging and no-clobber stem install. Add cancellation/collision tests. Native editor windows, VST3 and physical hardware remain open.
+
+## RC18 persistent native rack
+- RC16/17 both published after successful core, Windows/Linux desktop and integration jobs. Persist portable native plugin IDs, target, bypass and settings in projects and recovery, with no executable path or index. Explicit per-session trusted relink, stable ID verification, missing-plugin blocking, legacy migration and undo/redo handling. Native GUI, VST3 and physical hardware remain release gates.

@@ -25,7 +25,7 @@ const MAX_LATENCY:usize=44100*2;
 pub struct Descriptor{pub index:u32,pub id:String,pub name:String}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Parameter{pub id:u32,pub name:String,pub min:f64,pub max:f64,pub value:f64,pub stepped:bool}
-#[derive(Clone,Debug,Serialize,Deserialize)]
+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
 pub struct Settings{pub plugin_id:String,pub values:Vec<(u32,f64)>,pub wet:f64,#[serde(default,skip_serializing_if="Option::is_none")]pub native_state:Option<String>}
 impl Settings{pub fn validate(&self)->Result<(),String>{if let Some(state)=&self.native_state{decode_state(state)?;}if self.plugin_id.len()>4096||self.values.len()>256||!self.wet.is_finite()||!(0.0..=1.).contains(&self.wet)||self.values.iter().any(|(_,v)|!v.is_finite()){return Err("Invalid effect settings".into());}let mut ids=std::collections::HashSet::new();if self.values.iter().any(|(id,_)|!ids.insert(*id)){return Err("Duplicate parameter ID".into());}Ok(())}}
 pub fn read_json<T:serde::de::DeserializeOwned>(path:&Path)->Result<T,String>{use std::io::Read;let mut b=Vec::new();std::fs::File::open(path).map_err(|e|e.to_string())?.take(2*1024*1024+1).read_to_end(&mut b).map_err(|e|e.to_string())?;if b.len()>2*1024*1024{return Err("Settings file too large".into());}serde_json::from_slice(&b).map_err(|e|e.to_string())}
@@ -492,6 +492,35 @@ pub unsafe fn export_channel(path:&Path,index:u32,project:&super::Project,mode:s
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct RackSpec{pub path:std::path::PathBuf,pub index:u32,pub track:Option<usize>,#[serde(default)]pub instrument:bool,pub settings:Option<Settings>}
 pub const MAX_INSERTS:usize=4;
+
+/// Portable project metadata. Executable paths and descriptor indices are
+/// deliberately absent: a user must select a library and resolve its stable
+/// plugin identity in the current session before any code or state is loaded.
+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedInsert{
+    pub track:Option<usize>,pub instrument:bool,pub name:String,
+    pub settings:Settings,#[serde(default)]pub bypass:bool,
+}
+pub fn validate_saved_rack(rack:&[SavedInsert])->Result<(),String>{
+    if rack.len()>MAX_INSERTS{return Err("Maximum four saved native inserts".into());}
+    let mut seen=std::collections::HashSet::new();
+    for item in rack{
+        if item.name.is_empty()||item.name.len()>4096||item.settings.plugin_id.is_empty()||
+           item.track.is_some_and(|t|t>=super::TRACKS)||!seen.insert(item.track)||
+           (item.instrument&&(item.track.is_none()||item.settings.wet!=1.)){
+            return Err("Invalid saved native insert".into());
+        }
+        item.settings.validate()?;
+    }Ok(())
+}
+/// Resolve stable descriptor ID, never a serialized library path or index.
+/// Refuse ambiguous IDs rather than guess.
+pub fn resolve_saved_insert<'a>(item:&SavedInsert,descriptors:&'a[Descriptor])->Result<&'a Descriptor,String>{
+    let mut matching=descriptors.iter().filter(|d|d.id==item.settings.plugin_id);
+    let first=matching.next().ok_or("Selected library does not contain the required plugin ID")?;
+    if matching.next().is_some(){return Err("Duplicate plugin ID in selected library".into());}Ok(first)
+}
 pub fn validate_rack(rack:&[RackSpec])->Result<(),String>{
     if rack.len()>MAX_INSERTS{return Err("Maximum four native inserts".into());}
     let mut seen=std::collections::HashSet::new();

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.18 — portable saved native rack
+- Save native rack identity, routing, bypass and bounded presets with project/recovery; never save executable paths.
+- Explicit trusted relink, ID verification and unresolved-plugin playback/export protection.
+- Legacy migration, undo/redo compatibility and project round-trip/validation tests.
+
+
 ## 1.0.0-rc.17 — responsive export jobs
 - Run WAV and stem exports off the GUI thread using immutable snapshots and parent-owned staging.
 - Single export job, elapsed-time cancel button, bounded worker timeout and reaping.

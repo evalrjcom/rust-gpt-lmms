@@ -139,12 +139,15 @@ pub struct Project {
     #[serde(default)] pub swing:f32,
     #[serde(default)] pub metronome:bool,
     #[serde(default)] pub mixer:fx::MixerFx,
+    // Shared, path-free configuration: opening a project never authorizes native code.
+    #[serde(default,skip_serializing_if="saved_rack_empty")] pub native_rack:std::sync::Arc<Vec<clap_effect::SavedInsert>>,
     // 0 = stopped; 1..=PATTERNS = requested clip. Latched by the engine on bar boundaries.
     #[serde(default,deserialize_with="session_compat")] pub session: [u8; TRACKS],
 }
+fn saved_rack_empty(rack:&std::sync::Arc<Vec<clap_effect::SavedInsert>>)->bool{rack.is_empty()}
 impl Default for Project {
     fn default() -> Self {
-        Self { version: 1, bpm: 120, master: 0.75, preview: 0, swing:0.,metronome:false,mixer:Default::default(), session: [0; TRACKS],
+        Self { version: 1, bpm: 120, master: 0.75, preview: 0, swing:0.,metronome:false,mixer:Default::default(), native_rack:Default::default(), session: [0; TRACKS],
             tracks: std::array::from_fn(|i| Track::new(Voice::ALL[i%Voice::ALL.len()])) }
     }
 }
@@ -194,6 +197,7 @@ impl Project {
             }
         }
         self.mixer.validate()?;
+        clap_effect::validate_saved_rack(&self.native_rack)?;
         if self.tracks.iter().filter_map(|t|t.sf.as_ref()).map(|s|s.bytes.len()).sum::<usize>()>soundfont::MAX_SF_BYTES{return Err("Embedded SoundFont pool exceeds 64 MiB".into());}
         if self.tracks.iter().flat_map(|t|t.clips()).map(|(_,a)|a.stored_frames()).sum::<usize>()>media::MAX_AUDIO_FRAMES*8{return Err("Project audio pool exceeds 240 seconds of stereo PCM".into());}
         Ok(())

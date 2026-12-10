@@ -20,7 +20,7 @@ fn text(s: &str,x: i32,y: i32,w: i32,h: i32,col: u32) {
     draw::draw_text2(s,x,y,w,h,Align::Left | Align::Inside);
 }
 #[derive(Clone, Copy)]
-enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8), Page(usize), Swing(f32), Metronome(bool), Auto(bool,usize,Option<f32>), ResizeNote(usize,usize,usize), AudioSlot(usize), Warp(usize), Fx(usize,f32), Bus(u8), MixerFx(usize,f32), SfLoad, SfRemove, SfPreset(usize), SfPage(i32), TrackPage(usize), PitchPage(usize), ImportSongMidi, ImportLmms, RenameTrack, Autosave, Quit, Smoke(usize), MonitorToggle, CapturePoll, CaptureFinish, ClapEffect, ClapInstrument, LiveClapSelect, LiveClapBypass, LiveClapRemove, CancelExport }
+enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8), Page(usize), Swing(f32), Metronome(bool), Auto(bool,usize,Option<f32>), ResizeNote(usize,usize,usize), AudioSlot(usize), Warp(usize), Fx(usize,f32), Bus(u8), MixerFx(usize,f32), SfLoad, SfRemove, SfPreset(usize), SfPage(i32), TrackPage(usize), PitchPage(usize), ImportSongMidi, ImportLmms, RenameTrack, Autosave, Quit, Smoke(usize), MonitorToggle, CapturePoll, CaptureFinish, ClapEffect, ClapInstrument, LiveClapSelect, LiveClapBypass, LiveClapRemove, LiveClapRelink, CancelExport }
 struct State {
     p: Project, selected: usize, playhead: Arc<AtomicUsize>,
     undo: Vec<Project>, redo: Vec<Project>,
@@ -246,9 +246,33 @@ fn route_native_note(configs:&[live_insert::Config],track:usize,key:u8,velocity:
         c.held[key as usize].store(velocity.min(127),Ordering::Release);true
     }else{false}
 }
-fn choose_insert(configs:&[live_insert::Config],selected:usize)->Option<usize>{
+fn choose_saved_insert(rack:&[rust_gpt_lmms::clap_effect::SavedInsert],selected:usize)->Option<usize>{
     let target=match dialog::choice2_default(&format!("Choose insert target: master or track {}?",selected+1),"Cancel","Master","Selected track"){Some(1)=>None,Some(2)=>Some(selected),_=>return None};
-    configs.iter().position(|c|c.track==target)
+    rack.iter().position(|c|c.track==target)
+}
+fn saved_config(c:&live_insert::Config)->Result<rust_gpt_lmms::clap_effect::SavedInsert,String>{
+    Ok(rust_gpt_lmms::clap_effect::SavedInsert{track:c.track,instrument:c.instrument,name:c.name.clone(),settings:c.settings.clone().ok_or("Missing native plugin identity")?,bypass:c.bypass.load(Ordering::Acquire)})
+}
+fn matches_saved(c:&live_insert::Config,s:&rust_gpt_lmms::clap_effect::SavedInsert)->bool{
+    c.track==s.track&&c.instrument==s.instrument&&c.settings.as_ref()==Some(&s.settings)
+}
+fn missing_native(p:&Project,configs:&[live_insert::Config],stems:bool)->bool{
+    p.native_rack.iter().any(|s|!s.bypass&&(!stems||s.track.is_some())&&!configs.iter().any(|c|matches_saved(c,s)))
+}
+fn reconcile_native(p:&Project,configs:&mut Vec<live_insert::Config>){
+    configs.retain(|c|p.native_rack.iter().any(|s|matches_saved(c,s)));
+    for c in configs{if let Some(s)=p.native_rack.iter().find(|s|matches_saved(c,s)){c.bypass.store(s.bypass,Ordering::Release);if s.bypass{c.clear_notes();}}}
+}
+fn relink_native(item:&rust_gpt_lmms::clap_effect::SavedInsert)->Result<Option<live_insert::Config>,String>{
+    use std::ffi::OsStr;use rust_gpt_lmms::clap_effect::{self,Descriptor};
+    let Some(path)=file(false,"*.clap")else{return Ok(None);};let path=std::fs::canonicalize(path).map_err(|e|e.to_string())?;
+    if dialog::choice2_default(&format!("Relink {} ({}). Only choose a trusted library. Native code and saved state run with your privileges; worker is not a sandbox.",item.name,item.settings.plugin_id),"Cancel","Trust and scan","")!=Some(1){return Ok(None);}
+    let tmp=tempfile::tempdir().map_err(|e|e.to_string())?;let list=tmp.path().join("plugins.json");
+    run_worker(&[OsStr::new("--clap-scan"),path.as_os_str(),list.as_os_str()])?;
+    let descriptors:Vec<Descriptor>=clap_effect::read_json(&list)?;
+    let d=clap_effect::resolve_saved_insert(item,&descriptors)?;
+    if item.settings.native_state.is_some()&&dialog::choice2_default("Load this project's trusted native plugin state when playing or exporting?","Cancel","Authorize state","")!=Some(1){return Ok(None);}
+    Ok(Some(live_insert::Config{path,index:d.index,name:item.name.clone(),track:item.track,instrument:item.instrument,held:live_insert::empty_held(),settings:Some(item.settings.clone()),bypass:Arc::new(std::sync::atomic::AtomicBool::new(item.bypass)),failed:Arc::new(std::sync::atomic::AtomicBool::new(false))}))
 }
 fn render_clap_pattern(pattern:rust_gpt_lmms::Pattern,bpm:u16,swing:f32,bar:u8)->Result<Option<AudioClip>,String>{
     use std::ffi::OsStr;
@@ -401,7 +425,7 @@ fn desktop_main(){
     let mut capture:Option<(usize,usize,bool,devices::Capture,Option<Sink>)>=None;
     let mut export:Option<export_job::Job>=None;
     let mut midi_input:Option<midir::MidiInputConnection<()>>=None;
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC17");
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC18");
     win.set_color(c(BG));
     let mut viewport=fltk::group::Scroll::new(0,0,1120,768,"");
     viewport.set_type(fltk::group::ScrollType::Both);
@@ -474,11 +498,13 @@ fn desktop_main(){
             for (i,label) in ["Direct","Bus A","Bus B"].into_iter().enumerate(){let xx=x+10+i as i32*165;rect(xx,y+315,155,35,if t.fx.bus as usize==i{0x35634f}else{LINE});text(label,xx+12,y+315,145,35,TEXT);}
             text("BUS AND MASTER PROCESSING",x+555,y+42,500,28,TEXT);
             for (i,(label,v)) in [("Bus A gain",p.mixer.bus_gain[0]),("Bus B gain",p.mixer.bus_gain[1]),("Bus A comp",p.mixer.bus_compression[0]),("Bus B comp",p.mixer.bus_compression[1]),("Master comp",p.mixer.master_compression),("Reverb return",p.mixer.reverb_return)].into_iter().enumerate(){let yy=y+85+i as i32*55;text(label,x+555,yy,135,28,TEXT);rect(x+695,yy+9,370,12,LINE);rect(x+695,yy+9,(370.*v)as i32,12,GREEN);}
-            text("LIVE CLAP INSERT  •  Master or selected channel  •  Stereo WAV includes insert",x+10,y+430,1070,26,TEXT);
-            for (i,label) in ["Select CLAP effect","Bypass / enable","Remove"].into_iter().enumerate(){let xx=x+10+i as i32*190;rect(xx,y+463,180,35,LINE);text(label,xx+10,y+463,170,35,TEXT);}
-            text(&format!("Native inserts: {}/4 • one per target",model.live_clap.len()),x+590,y+463,470,35,TEXT);
-            for (n,c) in model.live_clap.iter().enumerate(){let label=format!("{} • {}{} • {:.0}% wet • {}",c.track.map_or_else(||"Master".into(),|t|format!("Track {}",t+1)),if c.instrument{"Instrument: "}else{""},c.name,c.settings.as_ref().map_or(100.,|s|s.wet*100.),if c.failed.load(Ordering::Acquire){"Dry fallback"}else if c.bypass.load(Ordering::Relaxed){"Bypassed"}else{"Enabled"});
-                text(&label,x+10+(n%2)as i32*540,y+505+(n/2)as i32*24,530,24,TEXT);}
+            text("NATIVE CLAP RACK  •  Saved plugin IDs and settings  •  Relink trusted libraries after opening",x+10,y+430,1070,26,TEXT);
+            for (i,label) in ["Add / replace","Bypass / enable","Remove","Relink saved plugin"].into_iter().enumerate(){let xx=x+10+i as i32*190;rect(xx,y+463,180,35,LINE);text(label,xx+10,y+463,170,35,TEXT);}
+            text(&format!("{}/4 inserts • {} linked",p.native_rack.len(),model.live_clap.len()),x+780,y+463,300,35,TEXT);
+            for (n,s) in p.native_rack.iter().enumerate(){let linked=model.live_clap.iter().find(|c|matches_saved(c,s));
+                let state=if s.bypass{"Bypassed"}else if let Some(c)=linked{if c.failed.load(Ordering::Acquire){"Dry fallback"}else{"Linked"}}else{"Needs relink"};
+                let label=format!("{} • {}{} • {:.0}% wet • {}",s.track.map_or_else(||"Master".into(),|t|format!("Track {}",t+1)),if s.instrument{"Instrument: "}else{""},s.name,s.settings.wet*100.,state);
+                text(&label,x+10+(n%2)as i32*540,y+505+(n/2)as i32*24,530,24,if linked.is_none()&&!s.bypass{BLUE}else{TEXT});}
             return;
         }
         if model.view==6 {
@@ -641,7 +667,7 @@ fn desktop_main(){
         }
         if view==8{
             if !matches!(e,Event::Push|Event::Drag){return false;}
-            if e==Event::Push&&(10..580).contains(&x)&&(463..498).contains(&y){match (x-10)/190{0=>s.send(Msg::LiveClapSelect),1=>s.send(Msg::LiveClapBypass),2=>s.send(Msg::LiveClapRemove),_=>{}}}
+            if e==Event::Push&&(10..770).contains(&x)&&(463..498).contains(&y){match (x-10)/190{0=>s.send(Msg::LiveClapSelect),1=>s.send(Msg::LiveClapBypass),2=>s.send(Msg::LiveClapRemove),3=>s.send(Msg::LiveClapRelink),_=>{}}}
             else if (160..500).contains(&x)&&(85..305).contains(&y){s.send(Msg::Fx(((y-85)/55)as usize,(x-160)as f32/340.));}
             else if (695..1065).contains(&x)&&(85..415).contains(&y){s.send(Msg::MixerFx(((y-85)/55)as usize,(x-695)as f32/370.));}
             else if e==Event::Push&&(10..505).contains(&x)&&(315..350).contains(&y){s.send(Msg::Bus(((x-10)/165)as u8));}return true;
@@ -801,7 +827,7 @@ fn desktop_main(){
                 }
                 Msg::Open => if let Some(path)=file(false,"*.rgm") {
                     match Project::load(&path) {
-                        Ok(p)=>{ if let Some(a)=audio.as_mut(){a.stop();} capture.take();st.recording=false;st.live_clap.clear(); st.p=p; st.selected=0;st.track_page=0;st.page=0; st.playhead.store(0,Ordering::Relaxed); st.undo.clear(); st.redo.clear(); unsaved=false;remove_recovery(recovery.as_deref());saved_revision=None;status.set_label("Project loaded"); }
+                        Ok(p)=>{ if let Some(a)=audio.as_mut(){a.stop();} capture.take();st.recording=false;st.live_clap.clear(); st.p=p; st.selected=0;st.track_page=0;st.page=0; st.playhead.store(0,Ordering::Relaxed); st.undo.clear(); st.redo.clear(); unsaved=false;remove_recovery(recovery.as_deref());saved_revision=None;status.set_label(if st.p.native_rack.is_empty(){"Project loaded"}else{"Project loaded — native rack saved; relink or bypass missing plugins in Mixer FX"}); }
                         Err(e)=>status.set_label(&format!("Open failed: {e}")),
                     }
                 },
@@ -809,6 +835,7 @@ fn desktop_main(){
                 Msg::Quit|Msg::Autosave|Msg::Smoke(_)|Msg::CapturePoll|Msg::CancelExport=>unreachable!(),
                 Msg::Export => {
                     if export.is_some(){status.set_label("An export is already running");}
+                    else if missing_native(&st.p,&st.live_clap,false){status.set_label("Relink or bypass all missing native plugins in Mixer FX before export");}
                     else if let Some(path)=file(true,"*.wav"){
                         let kind=export_job::Kind::Wav;
                         match export_job::Job::start(with_ext(path,"wav"),st.p.clone(),current_mode,export_snapshot(&st.live_clap,kind),kind){
@@ -842,7 +869,7 @@ fn desktop_main(){
                     else if dialog::choice2_default("Use headphones, not speakers. Live microphone monitoring can cause feedback.","Cancel","Enable headphones","")==Some(1){st.monitor_enabled=true;}
                 }
                 Msg::Capture|Msg::CaptureFinish=>{
-                    if !st.live_clap.is_empty()&&capture.is_none(){status.set_label("Remove live preview insert before recording; latency is not calibrated");continue;}
+                    if !st.p.native_rack.is_empty()&&capture.is_none(){status.set_label("Remove live preview insert before recording; latency is not calibrated");continue;}
                     if let Some((track,clip_slot,_,c,monitor))=capture.take(){
                         drop(monitor);st.recording=false;let result=c.finish();st.record_gate.store(0,Ordering::Release);
                         match result{Ok(clip)=>{let bar=clip.start_bar as usize;st.p.tracks[track].set_clip(clip_slot,Some(clip));st.selected=track;st.track_page=track/PAGE_TRACKS;st.page=bar/PAGE_BARS;st.audio_slot=clip_slot;dirty=true;status.set_label(&format!("Recorded take at bar {}",bar+1));},Err(e)=>status.set_label(&format!("Recording: {e}"))}
@@ -884,11 +911,45 @@ fn desktop_main(){
                 Msg::ImportAudio=>if let Some(path)=file(false,"*.wav"){match AudioClip::import(&path,(st.page*PAGE_BARS)as u8){Ok(a)=>{st.p.tracks[t].set_clip(aslot,Some(a));dirty=true;},Err(e)=>status.set_label(&format!("Import failed: {e}"))}},
                 Msg::RemoveAudio=>{dirty=st.p.tracks[t].clip(aslot).is_some();st.p.tracks[t].set_clip(aslot,None);}
                 Msg::AudioSlot(i)=>st.audio_slot=i.min(AUDIO_SLOTS-1),
-                Msg::LiveClapSelect=>{if st.recording{status.set_label("Finish recording first");}else{match select_live_clap(st.selected){Ok(Some(c))=>{if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);if let Some(pos)=st.live_clap.iter().position(|x|x.track==c.track){st.live_clap[pos]=c;status.set_label("Insert replaced; press Play");}
-                        else if st.live_clap.len()<rust_gpt_lmms::clap_effect::MAX_INSERTS{st.live_clap.push(c);status.set_label("Insert added; press Play");}
-                        else{status.set_label("Four inserts maximum; remove one first");}},Ok(None)=>{},Err(e)=>status.set_label(&e)}}}
-                Msg::LiveClapBypass=>if let Some(i)=choose_insert(&st.live_clap,st.selected){let c=&st.live_clap[i];let v=!c.bypass.load(Ordering::Relaxed);c.bypass.store(v,Ordering::Release);if v{c.clear_notes();}status.set_label(if v{"CLAP insert bypassed"}else{"CLAP insert enabled"});},
-                Msg::LiveClapRemove=>{if st.recording{status.set_label("Finish recording first");}else if let Some(i)=choose_insert(&st.live_clap,st.selected){st.live_clap.remove(i);if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);status.set_label("CLAP insert removed");}}
+                Msg::LiveClapSelect=>{
+                    if st.recording{status.set_label("Finish recording first");}
+                    else{match select_live_clap(st.selected){
+                        Ok(Some(c))=>match saved_config(&c){
+                            Ok(saved)=>{
+                                let pos=st.p.native_rack.iter().position(|x|x.track==saved.track);
+                                if pos.is_none()&&st.p.native_rack.len()>=rust_gpt_lmms::clap_effect::MAX_INSERTS{status.set_label("Four inserts maximum; remove one first");}
+                                else{if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);
+                                    let rack=Arc::make_mut(&mut st.p.native_rack);
+                                    if let Some(i)=pos{rack[i]=saved;}else{rack.push(saved);}
+                                    st.live_clap.retain(|x|x.track!=c.track);st.live_clap.push(c);dirty=true;
+                                    status.set_label("Native insert saved in project; press Play");
+                                }
+                            },Err(e)=>status.set_label(&e)
+                        },Ok(None)=>{},Err(e)=>status.set_label(&e)
+                    }}
+                }
+                Msg::LiveClapRelink=>{
+                    if st.recording{status.set_label("Finish recording first");}
+                    else if let Some(i)=choose_saved_insert(&st.p.native_rack,st.selected){
+                        let saved=st.p.native_rack[i].clone();
+                        match relink_native(&saved){Ok(Some(c))=>{
+                            if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);
+                            st.live_clap.retain(|x|x.track!=c.track);st.live_clap.push(c);status.set_label("Trusted plugin linked for this session; press Play");
+                        },Ok(None)=>{},Err(e)=>status.set_label(&e)}
+                    }
+                }
+                Msg::LiveClapBypass=>if let Some(i)=choose_saved_insert(&st.p.native_rack,st.selected){
+                    let saved=&mut Arc::make_mut(&mut st.p.native_rack)[i];saved.bypass=!saved.bypass;let v=saved.bypass;let target=saved.track;
+                    if let Some(c)=st.live_clap.iter().find(|c|c.track==target){c.bypass.store(v,Ordering::Release);if v{c.clear_notes();}}
+                    dirty=true;status.set_label(if v{"CLAP insert bypassed"}else{"CLAP insert enabled; relink if needed"});
+                },
+                Msg::LiveClapRemove=>{
+                    if st.recording{status.set_label("Finish recording first");}
+                    else if let Some(i)=choose_saved_insert(&st.p.native_rack,st.selected){
+                        let removed=Arc::make_mut(&mut st.p.native_rack).remove(i);st.live_clap.retain(|c|c.track!=removed.track);
+                        if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);dirty=true;status.set_label("CLAP insert removed");
+                    }
+                }
                 Msg::ClapInstrument=>{
                     if st.recording{status.set_label("Finish recording first");}
                     else if st.p.tracks[t].clip(aslot).is_some()&&dialog::choice2_default("Replace selected audio clip with rendered instrument?","Cancel","Render","")!=Some(1){}
@@ -910,6 +971,7 @@ fn desktop_main(){
                 Msg::Synth(i,v)=>{let a=&mut st.p.tracks[t].synth;match i{0=>a.attack=(v*2.).max(0.001),1=>a.decay=(v*2.).max(0.001),2=>a.sustain=v,3=>a.release=(v*2.).max(0.001),4=>a.cutoff=v,5=>a.delay=v,_=>{}}dirty=true;}
                 Msg::Stems=>{
                     if export.is_some(){status.set_label("An export is already running");}
+                    else if missing_native(&st.p,&st.live_clap,true){status.set_label("Relink or bypass missing track plugins before stem export");}
                     else{let mut d=dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseDir);d.show();let path=d.filename();if !path.as_os_str().is_empty(){
                         let kind=export_job::Kind::Stems;
                         match export_job::Job::start(path,st.p.clone(),current_mode,export_snapshot(&st.live_clap,kind),kind){
@@ -919,6 +981,7 @@ fn desktop_main(){
                     }}
                 }
                 Msg::Play => {
+                    if missing_native(&st.p,&st.live_clap,false){status.set_label("Relink or bypass missing plugins in Mixer FX before Play");continue;}
                     if audio.is_none(){ audio=Audio::new().ok(); }
                     if let Some(a)=audio.as_mut() {
                         // A previous worker may still be reaping after Stop.
@@ -968,14 +1031,15 @@ fn desktop_main(){
             if dirty {
                 if st.undo.len() >= 64 { st.undo.remove(0); }
                 st.undo.push(before); st.redo.clear();unsaved=true;
-                if !matches!(m,Msg::ImportSongMidi|Msg::ImportLmms|Msg::ImportMidi|Msg::Capture|Msg::CaptureFinish|Msg::ClapEffect|Msg::ClapInstrument){status.set_label("Edited • Playback updates live; save to keep changes.");}
+                if !matches!(m,Msg::ImportSongMidi|Msg::ImportLmms|Msg::ImportMidi|Msg::Capture|Msg::CaptureFinish|Msg::ClapEffect|Msg::ClapInstrument|Msg::LiveClapSelect|Msg::LiveClapBypass|Msg::LiveClapRemove){status.set_label("Edited • Playback updates live; save to keep changes.");}
             }
             if dirty || matches!(m,Msg::Undo|Msg::Redo|Msg::New|Msg::Demo|Msg::Open) {
+                let saved_project=st.p.clone();reconcile_native(&saved_project,&mut st.live_clap);
                 if let Ok(snapshot)=ProjectSnapshot::new(st.p.clone()){if let Ok(mut p)=shared.lock(){p.0=p.0.wrapping_add(1);p.1=snapshot;}}
             }
             refresh(&st,&mut selected,&mut voice,&mut gain,&mut pan,&mut mute,&mut solo,&mut bpm,&mut master);
             pattern.set_value(st.p.preview as i32);page.set_value(st.page as i32);track_page.set_value(st.track_page as i32);pitch_page.set_value(st.pitch_page as i32);swing.set_value(st.p.swing as f64);metro.set_value(st.p.metronome);
-            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC17 *"}else{"Rust GPT LMMS — 1.0 RC17"});
+            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC18 *"}else{"Rust GPT LMMS — 1.0 RC18"});
             drop(st); editor.redraw();
         }
     }

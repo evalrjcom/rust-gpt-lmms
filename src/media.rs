@@ -47,6 +47,20 @@ impl AudioClip {
         Self::from_pcm(path.file_name().unwrap_or_default().to_string_lossy().into_owned(),pcm,start_bar)
     }
 }
+/// Write the embedded PCM source, without track gain, fades, trim, warp or
+/// native effects. Source is already in the project's 44.1 kHz stereo format.
+/// Do not overwrite existing files: a calibration take may be irreplaceable.
+pub fn export_clip_source(path:&Path,clip:&AudioClip)->Result<(),String>{
+    clip.validate()?;
+    let dir=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
+    let mut tmp=tempfile::NamedTempFile::new_in(dir).map_err(|e|e.to_string())?;
+    {let mut wav=hound::WavWriter::new(tmp.as_file_mut(),hound::WavSpec{channels:2,sample_rate:RATE,bits_per_sample:16,sample_format:hound::SampleFormat::Int}).map_err(|e|e.to_string())?;
+        for frame in clip.pcm.iter(){for &v in frame{wav.write_sample(v).map_err(|e|e.to_string())?;}}
+        wav.finalize().map_err(|e|e.to_string())?;
+    }
+    tmp.as_file().sync_all().map_err(|e|e.to_string())?;
+    tmp.persist_noclobber(path).map_err(|e|e.to_string())?;Ok(())
+}
 pub fn resample(raw:&[f32], channels:usize, rate:u32)->Result<Vec<[i16;2]>,String>{
     if channels==0 || rate==0 || raw.len()<channels {return Err("Empty or invalid PCM".into());}
     let frames=raw.len()/channels;
@@ -118,4 +132,17 @@ use super::*;
     let y=stretch(&x,66150).unwrap();assert_eq!(y.len(),66150);let crossings=y.windows(2).filter(|v|v[0][0]<=0&&v[1][0]>0).count();assert!((630..690).contains(&crossings),"crossings {crossings}");
 }
 #[test]fn warp_reset_retains_source(){let mut a=AudioClip::from_pcm("x".into(),vec![[100,100];4096],0).unwrap();a.warp_to(8192).unwrap();assert_eq!(a.frames(),8192);a.warped=None;assert_eq!(a.frames(),4096);}
+}
+
+#[cfg(test)]mod source_export_tests{
+    use super::*;
+    #[test]fn raw_source_is_unprocessed_and_no_clobber(){
+        let t=tempfile::tempdir().unwrap();let p=t.path().join("take.wav");
+        let pcm=vec![[123,-456],[789,-123],[32767,-32768],[12,34]];
+        let mut clip=AudioClip::from_pcm("take".into(),pcm.clone(),0).unwrap();
+        clip.trim_start=1;clip.trim_end=3;clip.fade=200;clip.warped=Some(Arc::new(vec![[0,0];6]));
+        export_clip_source(&p,&clip).unwrap();let r=hound::WavReader::open(&p).unwrap();assert_eq!(r.spec().sample_rate,RATE);
+        assert_eq!(r.into_samples::<i16>().collect::<Result<Vec<_>,_>>().unwrap(),pcm.into_iter().flatten().collect::<Vec<_>>());
+        let before=std::fs::read(&p).unwrap();assert!(export_clip_source(&p,&clip).is_err());assert_eq!(std::fs::read(&p).unwrap(),before);
+    }
 }

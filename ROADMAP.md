@@ -113,3 +113,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC24 consolidated hardware qualification tools
 - RC23 corrected CI and publication passed. RC24 adds bounded click reference and signed WAV comparison with explicit correction, single MIDI-port selection and disconnect note cleanup, mixed-format automated native rack persistence and full-mix reference test. Synthetic measurements are not physical results. Continue qualification with the actual acceptance checklist rather than labeling 1.0 stable prematurely.
+
+## RC25 consolidated software reliability candidate
+- RC24 all CI jobs and publication passed. Add explicit session audio device selection, reset calibration when hardware changes, source-only WAV export for physical measurement, all-notes-off/reset handling, and shared CI dependency lock plus exact package commit identity. Software candidate remains prerelease until measured hardware and real third-party plugin evidence are available. Do not endlessly add unrelated features to substitute for the outstanding physical release gates.

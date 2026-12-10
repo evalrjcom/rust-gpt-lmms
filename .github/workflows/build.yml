@@ -12,8 +12,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --no-default-features
+      - name: Resolve one dependency lock for this candidate
+        run: cargo generate-lockfile
+      - run: cargo test --locked --no-default-features
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate-cargo-lock
+          path: Cargo.lock
+          if-no-files-found: error
   desktop:
+    needs: core
     strategy:
       fail-fast: false
       matrix:
@@ -22,6 +30,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-cargo-lock
+          path: .
       - name: Windows CMake compatibility
         if: runner.os == 'Windows'
         shell: pwsh
@@ -36,29 +48,29 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build pkg-config libasound2-dev libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev libxrender-dev libxfixes-dev libpango1.0-dev libgl1-mesa-dev libglu1-mesa-dev xvfb xauth
       - run: cmake --version
-      - run: cargo test
+      - run: cargo test --locked
       - name: Compile original CLAP test fixture
-        run: cargo build --example clap_fixture
+        run: cargo build --locked --example clap_fixture
       - name: Linux CLAP worker integration
         if: runner.os == 'Linux'
         run: |
           cp target/debug/examples/libclap_fixture.so "$RUNNER_TEMP/gain.clap"
-          RGM_CLAP_FIXTURE="$RUNNER_TEMP/gain.clap" cargo test --test clap_worker
+          RGM_CLAP_FIXTURE="$RUNNER_TEMP/gain.clap" cargo test --locked --test clap_worker
       - name: Windows CLAP worker integration
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           Copy-Item target/debug/examples/clap_fixture.dll "$env:RUNNER_TEMP/gain.clap"
           $env:RGM_CLAP_FIXTURE = "$env:RUNNER_TEMP/gain.clap"
-          cargo test --test clap_worker
+          cargo test --locked --test clap_worker
       - name: Compile original VST3 test fixture
-        run: cargo build --example vst3_fixture
+        run: cargo build --locked --example vst3_fixture
       - name: Linux VST3 worker integration
         if: runner.os == 'Linux'
         run: |
           mkdir -p "$RUNNER_TEMP/Gain.vst3/Contents/x86_64-linux"
           cp target/debug/examples/libvst3_fixture.so "$RUNNER_TEMP/Gain.vst3/Contents/x86_64-linux/Gain.so"
-          RGM_CLAP_FIXTURE="$RUNNER_TEMP/gain.clap" RGM_VST3_FIXTURE="$RUNNER_TEMP/Gain.vst3" cargo test --test vst3_worker
+          RGM_CLAP_FIXTURE="$RUNNER_TEMP/gain.clap" RGM_VST3_FIXTURE="$RUNNER_TEMP/Gain.vst3" cargo test --locked --test vst3_worker
       - name: Windows VST3 worker integration
         if: runner.os == 'Windows'
         shell: pwsh
@@ -67,8 +79,8 @@ jobs:
           Copy-Item target/debug/examples/vst3_fixture.dll "$env:RUNNER_TEMP/Gain.vst3/Contents/x86_64-win/Gain.vst3"
           $env:RGM_VST3_FIXTURE = "$env:RUNNER_TEMP/Gain.vst3"
           $env:RGM_CLAP_FIXTURE = "$env:RUNNER_TEMP/gain.clap"
-          cargo test --test vst3_worker
-      - run: cargo build --release
+          cargo test --locked --test vst3_worker
+      - run: cargo build --locked --release
       - name: Windows dense render stress test
         if: runner.os == 'Windows'
         shell: pwsh
@@ -94,21 +106,24 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force package
-          Copy-Item target/release/rust-gpt-lmms.exe,README.md,CHANGELOG.md,HARDWARE-ACCEPTANCE.md package/
+          Copy-Item target/release/rust-gpt-lmms.exe,README.md,CHANGELOG.md,HARDWARE-ACCEPTANCE.md,Cargo.lock package/
+          Set-Content -Path package/BUILD-COMMIT.txt -Value $env:GITHUB_SHA
           Compress-Archive -Path package/* -DestinationPath rust-gpt-lmms-windows-x64.zip
       - name: Package Linux
         if: runner.os == 'Linux'
         run: |
-          tar -czf rust-gpt-lmms-linux-x64.tar.gz -C target/release rust-gpt-lmms -C ../.. README.md CHANGELOG.md HARDWARE-ACCEPTANCE.md
+          printf '%s\n' "$GITHUB_SHA" > BUILD-COMMIT.txt
+          tar -czf rust-gpt-lmms-linux-x64.tar.gz -C target/release rust-gpt-lmms -C ../.. README.md CHANGELOG.md HARDWARE-ACCEPTANCE.md Cargo.lock BUILD-COMMIT.txt
       - name: Validate extracted Windows package
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $dest = Join-Path $env:RUNNER_TEMP "rgm-package-check"
           Expand-Archive -Path rust-gpt-lmms-windows-x64.zip -DestinationPath $dest -Force
-          foreach ($name in @("rust-gpt-lmms.exe","README.md","CHANGELOG.md","HARDWARE-ACCEPTANCE.md")) {
+          foreach ($name in @("rust-gpt-lmms.exe","README.md","CHANGELOG.md","HARDWARE-ACCEPTANCE.md","Cargo.lock","BUILD-COMMIT.txt")) {
             if (-not (Test-Path (Join-Path $dest $name) -PathType Leaf)) { throw "Missing packaged file $name" }
           }
+          if ((Get-Content (Join-Path $dest "BUILD-COMMIT.txt")).Trim() -ne $env:GITHUB_SHA) { throw "Package SHA mismatch" }
           $p = Start-Process -FilePath (Join-Path $dest "rust-gpt-lmms.exe") -WorkingDirectory $dest -ArgumentList '--render-stress-test' -PassThru -Wait -NoNewWindow
           if ($p.ExitCode -ne 0) { throw "Packaged binary failed: $($p.ExitCode)" }
       - name: Validate extracted Linux package
@@ -120,6 +135,7 @@ jobs:
           cd "$dest"
           test -x rust-gpt-lmms
           test -s README.md && test -s CHANGELOG.md && test -s HARDWARE-ACCEPTANCE.md
+          test -s Cargo.lock && test "$(cat BUILD-COMMIT.txt)" = "$GITHUB_SHA"
           timeout 60s ./rust-gpt-lmms --render-stress-test
           timeout 30s xvfb-run -a ./rust-gpt-lmms --automation-gui-smoke
       - name: Windows executable

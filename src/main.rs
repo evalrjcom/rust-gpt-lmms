@@ -20,7 +20,7 @@ fn text(s: &str,x: i32,y: i32,w: i32,h: i32,col: u32) {
     draw::draw_text2(s,x,y,w,h,Align::Left | Align::Inside);
 }
 #[derive(Clone, Copy)]
-enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8), Page(usize), Swing(f32), Metronome(bool), Auto(bool,usize,Option<f32>), ResizeNote(usize,usize,usize), AudioSlot(usize), Warp(usize), Fx(usize,f32), Bus(u8), MixerFx(usize,f32), SfLoad, SfRemove, SfPreset(usize), SfPage(i32), TrackPage(usize), PitchPage(usize), ImportSongMidi, ImportLmms, RenameTrack, Autosave, Quit, Smoke(usize), MonitorToggle, CapturePoll, CaptureFinish, ClapEffect, Vst3Effect, ClapInstrument, LiveClapSelect, LiveClapBypass, LiveClapRemove, LiveClapRelink, LiveClapEditor, NativeAutomation, RecordingOffset, LoopbackReference, MeasureLoopback, CancelExport }
+enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8), Page(usize), Swing(f32), Metronome(bool), Auto(bool,usize,Option<f32>), ResizeNote(usize,usize,usize), AudioSlot(usize), Warp(usize), Fx(usize,f32), Bus(u8), MixerFx(usize,f32), SfLoad, SfRemove, SfPreset(usize), SfPage(i32), TrackPage(usize), PitchPage(usize), ImportSongMidi, ImportLmms, RenameTrack, Autosave, Quit, Smoke(usize), MonitorToggle, CapturePoll, CaptureFinish, ClapEffect, Vst3Effect, ClapInstrument, LiveClapSelect, LiveClapBypass, LiveClapRemove, LiveClapRelink, LiveClapEditor, NativeAutomation, RecordingOffset, LoopbackReference, MeasureLoopback, ChooseInput, ChooseOutput, ExportClipSource, CancelExport }
 struct State {
     p: Project, selected: usize, playhead: Arc<AtomicUsize>,
     undo: Vec<Project>, redo: Vec<Project>,
@@ -82,11 +82,13 @@ impl Source for LiveSource {
 }
 struct Audio { _stream: OutputStream, handle: OutputStreamHandle, sink: Option<Sink>, notes: HashMap<u8,Sink>, bend:f32, modulation:f32, song:bool }
 impl Audio {
-    fn new() -> Result<Self,String> {
-        let (stream,handle) = OutputStream::try_default().map_err(|e| e.to_string())?;
+    fn new() -> Result<Self,String> {Self::selected(None)}
+    fn selected(device:Option<&cpal::Device>)->Result<Self,String>{
+        let (stream,handle) = match device{Some(d)=>OutputStream::try_from_device(d),None=>OutputStream::try_default()}.map_err(|e| e.to_string())?;
         Ok(Self { _stream: stream, handle, sink: None, notes:HashMap::new(),bend:1.,modulation:0.,song:false })
     }
-    fn stop(&mut self) { self.song=false; if let Some(s) = self.sink.take() { s.stop(); } for (_,s) in self.notes.drain(){s.stop();} }
+    fn release_notes(&mut self){for (_,s) in self.notes.drain(){s.stop();}}
+    fn stop(&mut self) { self.song=false; if let Some(s) = self.sink.take() { s.stop(); } self.release_notes(); }
     fn audition(&mut self,t:&rust_gpt_lmms::Track,pitch:u8,velocity:u8)->Result<(),String>{
         if let Some(s)=self.notes.remove(&pitch){s.stop();}
         if velocity==0{return Ok(());}if self.notes.len()>=24 {if let Some(k)=self.notes.keys().next().copied(){if let Some(s)=self.notes.remove(&k){s.stop();}}}
@@ -108,6 +110,17 @@ impl Audio {
         sink.append(LiveSource { engine, shared, revision, insert,channel_insert,drain:None,master_drain:None, phase: 0, right: 0.0, frames: 0, position: position.clone(), meters, active, record_gate,song:self.song,last_step:None });
         self.sink = Some(sink); Ok(position)
     }
+}
+// None outside the result means Cancel; Some(None) selects system default.
+fn choose_audio_device(input:bool)->Result<Option<Option<cpal::Device>>,String>{
+    let devices=devices::available_devices(input)?;
+    let mut labels=vec!["0: System default".to_string()];
+    labels.extend(devices.iter().enumerate().map(|(i,d)|format!("{}: {}",i+1,devices::device_name(d))));
+    let Some(answer)=dialog::input_default(&format!("Select audio {} device (number):\n{}",if input{"input"}else{"output"},labels.join("\n")),"0")else{return Ok(None);};
+    let n=answer.trim().parse::<usize>().map_err(|_|"Invalid audio device number")?;
+    if n==0{return Ok(Some(None));}
+    let device=devices.into_iter().nth(n-1).ok_or("Audio device number out of range")?;
+    Ok(Some(Some(device)))
 }
 fn file(save: bool, pattern: &str) -> Option<PathBuf> {
     let mut d = dialog::NativeFileChooser::new(if save { dialog::NativeFileChooserType::BrowseSaveFile } else { dialog::NativeFileChooserType::BrowseFile });
@@ -680,10 +693,11 @@ fn desktop_main(){
     let state = Rc::new(RefCell::new(State { p: initial, selected: 0, playhead: Arc::new(AtomicUsize::new(0)), undo: Vec::new(), redo: Vec::new(), live_clap:Vec::new(),view: 0, note_length: 1, velocity: 100, midi_record:false,key:0,recording:false,monitor_enabled:false,record_gate:Arc::new(AtomicUsize::new(0)),record_seconds:0.,recording_offset:0,page:0,audio_slot:0,sf_page:0,track_page:0,pitch_page:1,drag_ghost:None, meters: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))), active: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))) }));
     let shared = Arc::new(Mutex::new((0_u64, initial_snapshot)));
     let mut audio = if smoke{None}else{Audio::new().ok()};
+    let mut input_device:Option<cpal::Device>=None;let mut output_device:Option<cpal::Device>=None;
     let mut capture:Option<(usize,usize,bool,devices::Capture,Option<Sink>)>=None;
     let mut export:Option<export_job::Job>=None;
     let mut midi_input:Option<midir::MidiInputConnection<()>>=None;
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC24");
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC25");
     win.set_color(c(BG));
     let mut viewport=fltk::group::Scroll::new(0,0,1120,768,"");
     viewport.set_type(fltk::group::ScrollType::Both);
@@ -789,6 +803,8 @@ fn desktop_main(){
             rect(x+10,y+525,420,32,0x365273);text(&format!("Overdub correction: {:+} ms (click to change)",model.recording_offset),x+18,y+525,410,32,TEXT);
             rect(x+440,y+525,250,32,0x365273);text("Create loopback click WAV",x+448,y+525,242,32,TEXT);
             rect(x+700,y+525,300,32,0x365273);text("Measure recorded loopback",x+708,y+525,292,32,TEXT);
+            rect(x+10,y+563,250,30,0x365273);text("Select audio input",x+18,y+563,242,30,TEXT);
+            rect(x+270,y+563,250,30,0x365273);text("Select audio output",x+278,y+563,242,30,TEXT);
             text("Generate new eight-bar song (replaces current project; Undo restores it). Choose key, then style.",x+10,y+160,1070,30,TEXT);
             let names=["C","C#","D","Eb","E","F","F#","G","Ab","A","Bb","B"];
             for (i,n) in names.iter().enumerate(){let xx=x+10+i as i32*80;rect(xx,y+200,74,34,if model.key==i{0x35634f}else{LINE});text(n,xx+20,y+200,50,34,TEXT);}
@@ -816,6 +832,7 @@ fn desktop_main(){
                 rect(x+865,y+445,212,45,if a.sampler{0x35634f}else{PANEL});text("Toggle sample instrument",x+875,y+445,200,45,TEXT);
                 rect(x+10,y+535,240,28,0x365273);text("Process clip with CLAP effect",x+18,y+535,230,28,TEXT);
                 rect(x+550,y+535,280,28,0x365273);text("Process clip with VST3 effect",x+558,y+535,272,28,TEXT);
+                rect(x+10,y+570,300,28,0x365273);text("Export raw clip source WAV",x+18,y+570,292,28,TEXT);
                 for (i,n) in ["1 bar","2 bars","4 bars","Reset"].into_iter().enumerate(){let xx=x+865+(i%2)as i32*106;let yy=y+494+(i/2)as i32*31;rect(xx,yy,101,28,LINE);text(n,xx+10,yy,90,28,TEXT);}
             }else{text("No audio on selected track. Choose Import WAV.",x+8,y+430,1000,30,TEXT);}
             rect(x+270,y+535,260,28,0x365273);text("Render pattern with CLAP instrument",x+276,y+535,252,28,TEXT);
@@ -947,6 +964,8 @@ fn desktop_main(){
             else if (10..430).contains(&x)&&(525..557).contains(&y){s.send(Msg::RecordingOffset);}
             else if (440..690).contains(&x)&&(525..557).contains(&y){s.send(Msg::LoopbackReference);}
             else if (700..1000).contains(&x)&&(525..557).contains(&y){s.send(Msg::MeasureLoopback);}
+            else if (10..260).contains(&x)&&(563..593).contains(&y){s.send(Msg::ChooseInput);}
+            else if (270..520).contains(&x)&&(563..593).contains(&y){s.send(Msg::ChooseOutput);}
             else if (10..970).contains(&x)&&(200..234).contains(&y){s.send(Msg::Key(((x-10)/80)as usize));}
             else if (10..730).contains(&x)&&(250..298).contains(&y){s.send(Msg::Generate(((x-10)/240)as usize));}
             else if (10..1066).contains(&x)&&(400..520).contains(&y){let k=LOW_NOTE+(poff+((x-10)/44)as usize)as u8;key_down=Some(k);s.send(Msg::Audition(k,100));}
@@ -958,6 +977,7 @@ fn desktop_main(){
             else if (10..250).contains(&x)&&(535..563).contains(&y){s.send(Msg::ClapEffect);}
             else if (270..530).contains(&x)&&(535..563).contains(&y){s.send(Msg::ClapInstrument);}
             else if (550..830).contains(&x)&&(535..563).contains(&y){s.send(Msg::Vst3Effect);}
+            else if (10..310).contains(&x)&&(570..598).contains(&y){s.send(Msg::ExportClipSource);}
             else if (665..1065).contains(&x)&&(402..432).contains(&y){s.send(Msg::AudioSlot(((x-665)/100)as usize));}
             else if (865..1077).contains(&x)&&(494..556).contains(&y){let i=((y-494)/31)*2+(x-865)/106;s.send(Msg::Warp([1,2,4,0][i as usize]));}
             else if (140..840).contains(&x)&&(440..536).contains(&y){let j=(y-440)/32;let v=(x-140)as f32/700.;s.send(if j==2{Msg::AudioFade((v*2000.)as u16)}else{Msg::AudioTrim(j==0,v)});}
@@ -1116,7 +1136,7 @@ fn desktop_main(){
                 Msg::MidiConnect=>{
                     if midi_input.take().is_some(){
                         for c in &st.live_clap{c.clear_notes();}
-                        if let Some(a)=audio.as_mut(){for (_,note) in a.notes.drain(){note.stop();}a.bend=1.;a.modulation=0.;}
+                        if let Some(a)=audio.as_mut(){a.release_notes();a.bend=1.;a.modulation=0.;}
                         status.set_label("MIDI disconnected; held notes released");
                     }
                     else{let result=(||->Result<_,String>{
@@ -1138,13 +1158,42 @@ fn desktop_main(){
                     let kind=status_byte&0xf0;
                     if kind==0x90||kind==0x80 {
                         let v=if kind==0x80{0}else{d2};
+                        if v==0{if let Some(a)=audio.as_mut(){if let Some(note)=a.notes.remove(&d1){note.stop();}}}
                         let playing=audio.as_ref().and_then(|a|a.sink.as_ref()).is_some_and(|s|!s.empty()&&!s.is_paused());
-                        if !route_native_note(&st.live_clap,t,d1,v,playing){if audio.is_none(){audio=Audio::new().ok();}if let Some(a)=audio.as_mut(){let _=a.audition(&st.p.tracks[t],d1,v);}}
+                        if !route_native_note(&st.live_clap,t,d1,v,playing){if audio.is_none(){audio=Audio::selected(output_device.as_ref()).ok();}if let Some(a)=audio.as_mut(){let _=a.audition(&st.p.tracks[t],d1,v);}}
                         if st.midi_record&&v>0&&d1>=LOW_NOTE&&d1<LOW_NOTE+PITCHES as u8&&!st.p.tracks[t].voice.drum(){let row=(d1-LOW_NOTE)as usize;let step=st.playhead.load(Ordering::Relaxed).saturating_sub(1)%STEPS;let mut p=st.p.tracks[t].pattern(slot);p.notes[row][step]=true;p.velocities[row][step]=v;p.lengths[row][step]=nl.min((STEPS-step)as u8);st.p.tracks[t].set_pattern(slot,p);dirty=true;}
-                    }else if kind==0xe0{if let Some(a)=audio.as_mut(){let value=((d2 as u16)<<7)|d1 as u16;a.bend=2.0_f32.powf((value as f32-8192.)/8192.*2./12.);for sink in a.notes.values(){sink.set_speed(a.bend);}}}
+                    }else if kind==0xb0&&matches!(d1,120|123){for c in &st.live_clap{c.clear_notes();}if let Some(a)=audio.as_mut(){a.release_notes();}}
+                    else if kind==0xb0&&d1==121{if let Some(a)=audio.as_mut(){a.bend=1.;a.modulation=0.;for sink in a.notes.values(){sink.set_speed(1.);sink.set_volume(1.);}}}
+                    else if kind==0xe0{if let Some(a)=audio.as_mut(){let value=((d2 as u16)<<7)|d1 as u16;a.bend=2.0_f32.powf((value as f32-8192.)/8192.*2./12.);for sink in a.notes.values(){sink.set_speed(a.bend);}}}
                     else if kind==0xb0&&d1==1{if let Some(a)=audio.as_mut(){a.modulation=d2 as f32/127.;for sink in a.notes.values(){sink.set_volume(1.-a.modulation*0.25);}}}
                 }
-                Msg::Audition(k,v)=>{let playing=audio.as_ref().and_then(|a|a.sink.as_ref()).is_some_and(|s|!s.empty()&&!s.is_paused());if !route_native_note(&st.live_clap,t,k,v,playing){if audio.is_none(){audio=Audio::new().ok();}if let Some(a)=audio.as_mut(){if let Err(e)=a.audition(&st.p.tracks[t],k,v){status.set_label(&e);}}}}
+                Msg::Audition(k,v)=>{if v==0{if let Some(a)=audio.as_mut(){if let Some(note)=a.notes.remove(&k){note.stop();}}}let playing=audio.as_ref().and_then(|a|a.sink.as_ref()).is_some_and(|s|!s.empty()&&!s.is_paused());if !route_native_note(&st.live_clap,t,k,v,playing){if audio.is_none(){audio=Audio::selected(output_device.as_ref()).ok();}if let Some(a)=audio.as_mut(){if let Err(e)=a.audition(&st.p.tracks[t],k,v){status.set_label(&e);}}}}
+                Msg::ChooseInput=>{
+                    if st.recording{status.set_label("Finish recording before changing devices");}
+                    else{match choose_audio_device(true){
+                        Ok(Some(d))=>{let name=d.as_ref().map(devices::device_name).unwrap_or_else(||"System default".into());
+                            input_device=d;st.recording_offset=0;st.monitor_enabled=false;
+                            status.set_label(&format!("Input: {name} • correction reset; monitoring off"));
+                        },Ok(None)=>{},Err(e)=>status.set_label(&e)
+                    }}
+                }
+                Msg::ChooseOutput=>{
+                    if st.recording{status.set_label("Finish recording before changing devices");}
+                    else{match choose_audio_device(false){
+                        Ok(Some(d))=>{
+                            let name=d.as_ref().map(devices::device_name).unwrap_or_else(||"System default".into());
+                            // Stop and reopen even if the device requires exclusive access.
+                            for c in &st.live_clap{c.clear_notes();}
+                            if let Some(mut old)=audio.take(){old.stop();}
+                            st.playhead.store(0,Ordering::Relaxed);st.recording_offset=0;st.monitor_enabled=false;
+                            output_device=d;
+                            match Audio::selected(output_device.as_ref()){
+                                Ok(a)=>{audio=Some(a);status.set_label(&format!("Output: {name} • press Play; correction reset"));},
+                                Err(e)=>status.set_label(&format!("Cannot open {name}: {e}; select another output"))
+                            }
+                        },Ok(None)=>{},Err(e)=>status.set_label(&e)
+                    }}
+                }
                 Msg::LoopbackReference=>{
                     if st.recording{status.set_label("Finish recording before creating a reference");}
                     else if let Some(path)=file(true,"*.wav"){match rust_gpt_lmms::calibration::reference_wav(&path){
@@ -1181,11 +1230,11 @@ fn desktop_main(){
                         else{
                             st.record_gate.store(0,Ordering::Release);
                             let result=(||->Result<_,String>{
-                                let c=devices::Capture::start(st.record_gate.clone(),st.monitor_enabled)?;
-                                let monitor=if let Some(source)=c.monitor(){if audio.is_none(){audio=Audio::new().ok();}let a=audio.as_ref().ok_or("No output device for monitoring")?;let sink=Sink::try_new(&a.handle).map_err(|e|e.to_string())?;sink.set_volume(0.2);sink.append(source);Some(sink)}else{None};
+                                let c=devices::Capture::start(st.record_gate.clone(),st.monitor_enabled,input_device.as_ref())?;
+                                let monitor=if let Some(source)=c.monitor(){if audio.is_none(){audio=Audio::selected(output_device.as_ref()).ok();}let a=audio.as_ref().ok_or("No output device for monitoring")?;let sink=Sink::try_new(&a.handle).map_err(|e|e.to_string())?;sink.set_volume(0.2);sink.append(source);Some(sink)}else{None};
                                 Ok((c,monitor))
                             })();
-                            match result{Ok((c,monitor))=>{capture=Some((t,aslot,synced,c,monitor));st.recording=true;st.record_seconds=0.;st.record_gate.store(if synced{devices::WAIT}else{st.page*PAGE_BARS+1},Ordering::Release);status.set_label(if synced{"Armed — begins at next song bar"}else{"Recording default microphone (30 seconds max)"});},Err(e)=>status.set_label(&format!("Recording failed: {e}"))}
+                            match result{Ok((c,monitor))=>{capture=Some((t,aslot,synced,c,monitor));st.recording=true;st.record_seconds=0.;st.record_gate.store(if synced{devices::WAIT}else{st.page*PAGE_BARS+1},Ordering::Release);status.set_label(if synced{"Armed — begins at next song bar"}else{"Recording selected input (30 seconds max)"});},Err(e)=>status.set_label(&format!("Recording failed: {e}"))}
                         }
                     }
                 }
@@ -1208,6 +1257,16 @@ fn desktop_main(){
                 Msg::ResizeNote(row,step,len)=>{let mut p=st.p.tracks[t].pattern(slot);if p.notes[row][step]{p.lengths[row][step]=len.clamp(1,STEPS-step)as u8;st.p.tracks[t].set_pattern(slot,p);dirty=true;}}
                 Msg::Key(k)=>st.key=k,
                 Msg::Generate(style)=>{if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);st.p=rust_gpt_lmms::compose::generate(style,st.key);dirty=true;}
+                Msg::ExportClipSource=>{
+                    if let Some(clip)=st.p.tracks[t].clip(aslot){
+                        if let Some(path)=file(true,"*.wav"){
+                            match rust_gpt_lmms::media::export_clip_source(&with_ext(path,"wav"),clip){
+                                Ok(())=>status.set_label("Raw clip source exported (no trim, fades, warp or mixer)"),
+                                Err(e)=>status.set_label(&format!("Clip export: {e}"))
+                            }
+                        }
+                    }else{status.set_label("Select an audio clip first");}
+                }
                 Msg::ImportAudio=>if let Some(path)=file(false,"*.wav"){match AudioClip::import(&path,(st.page*PAGE_BARS)as u8){Ok(a)=>{st.p.tracks[t].set_clip(aslot,Some(a));dirty=true;},Err(e)=>status.set_label(&format!("Import failed: {e}"))}},
                 Msg::RemoveAudio=>{dirty=st.p.tracks[t].clip(aslot).is_some();st.p.tracks[t].set_clip(aslot,None);}
                 Msg::AudioSlot(i)=>st.audio_slot=i.min(AUDIO_SLOTS-1),
@@ -1309,7 +1368,7 @@ fn desktop_main(){
                 }
                 Msg::Play => {
                     if missing_native(&st.p,&st.live_clap,false){status.set_label("Relink or bypass missing plugins in Mixer FX before Play");continue;}
-                    if audio.is_none(){ audio=Audio::new().ok(); }
+                    if audio.is_none(){ audio=Audio::selected(output_device.as_ref()).ok(); }
                     if let Some(a)=audio.as_mut() {
                         // A previous worker may still be reaping after Stop.
                         // Use a new failure flag per playback so old workers cannot
@@ -1366,7 +1425,7 @@ fn desktop_main(){
             }
             refresh(&st,&mut selected,&mut voice,&mut gain,&mut pan,&mut mute,&mut solo,&mut bpm,&mut master);
             pattern.set_value(st.p.preview as i32);page.set_value(st.page as i32);track_page.set_value(st.track_page as i32);pitch_page.set_value(st.pitch_page as i32);swing.set_value(st.p.swing as f64);metro.set_value(st.p.metronome);
-            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC24 *"}else{"Rust GPT LMMS — 1.0 RC24"});
+            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC25 *"}else{"Rust GPT LMMS — 1.0 RC25"});
             drop(st); editor.redraw();
         }
     }

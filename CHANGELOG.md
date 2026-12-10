@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0-rc.25 — consolidated device and release reliability
+- Explicit input/output device selection with calibration and monitor reset.
+- Raw clip source WAV export and no-clobber PCM round-trip regression.
+- MIDI all-notes-off/reset and note-off cleanup across track switches.
+- Shared per-candidate dependency lock, packaged Cargo.lock and tested SHA verification.
+
+
 ## 1.0.0-rc.24 — consolidated qualification tools
 - Generate a no-clobber calibration click WAV and estimate signed loopback offsets from two aligned WAV files; explicit correction.
 - Select MIDI input port; release held notes on manual disconnect.

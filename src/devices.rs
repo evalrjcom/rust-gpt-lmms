@@ -6,6 +6,12 @@ use std::{collections::VecDeque,sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize
 use rust_gpt_lmms::{RATE,BARS,media::{AudioClip,resample}};
 use rodio::Source;
 
+pub fn available_devices(input:bool)->Result<Vec<cpal::Device>,String>{
+    let host=cpal::default_host();
+    if input{Ok(host.input_devices().map_err(|e|e.to_string())?.take(64).collect())}
+    else{Ok(host.output_devices().map_err(|e|e.to_string())?.take(64).collect())}
+}
+pub fn device_name(device:&cpal::Device)->String{device.name().unwrap_or_else(|_|"Unknown device".into())}
 pub const WAIT:usize=usize::MAX;
 pub const CANCEL:usize=usize::MAX-1;
 // 0 = inactive, WAIT = armed, CANCEL = missed boundary, 1..=BARS = recording bar.
@@ -71,8 +77,11 @@ impl InputState{
 }
 pub struct Capture{stream:cpal::Stream,state:Arc<InputState>,rate:u32}
 impl Capture{
-    pub fn start(gate:Arc<AtomicUsize>,monitor:bool)->Result<Self,String>{
-        let device=cpal::default_host().default_input_device().ok_or("No default input device")?;
+    pub fn start(gate:Arc<AtomicUsize>,monitor:bool,selected:Option<&cpal::Device>)->Result<Self,String>{
+        // Keep the selected device handle for the session. If it disappears,
+        // return an error rather than silently falling back to another mic.
+        let fallback;
+        let device=match selected{Some(d)=>d,None=>{fallback=cpal::default_host().default_input_device().ok_or("No default input device")?;&fallback}};
         let config=device.default_input_config().map_err(|e|e.to_string())?;let format=config.sample_format();let config:cpal::StreamConfig=config.into();let channels=config.channels as usize;let rate=config.sample_rate.0;
         if !(1..=2).contains(&channels)||!(8000..=192000).contains(&rate){return Err("Input must be mono/stereo, 8–192 kHz".into());}
         let limit=rate as usize*channels*30;

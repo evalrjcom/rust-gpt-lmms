@@ -41,3 +41,6 @@
 - [ ] Hardware audio/MIDI input/output, recording alignment and monitoring, actual latency and stress verification on Windows/Linux.
 - [ ] Reliable packaging, documentation and signed/checksummed release, no critical known regressions.
 Do not label a release stable v1.0.0 just by changing the version number. Publish candidate releases until the gates are satisfied; document any explicitly agreed scope change.
+
+## RC3 recording milestone
+- Implemented next-bar capture arming, clip placement, bounded opt-in headphone monitoring and automatic capture completion. Tests simulate gate transitions and queue behavior; actual device latency, hardware clock drift and overdub quality still require physical loopback testing. Plugin hosting remains open.

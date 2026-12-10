@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0-rc.3 — recording and monitoring
+- Next-bar capture arming from the Song render clock, correct take placement and automatic 30-second completion.
+- Explicit opt-in headphone monitoring with bounded stereo queue, silence on underrun and fixed low gain.
+- Prevent conflicting transport/project operations while capture is armed; confirm replacement of occupied clip slots.
+- Three desktop unit tests for arming, bounded capture and monitor queue behavior. Physical latency and clock drift are not calibrated.
+
+
 ## 1.0.0-rc.2 — recovery safety
 - Exit without touching an existing recovery snapshot if recovery is cancelled or cannot be parsed.
 - Release the shared playback mutex before writing the autosave snapshot.

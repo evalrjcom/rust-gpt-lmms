@@ -3,7 +3,7 @@
 ## 1.0.0-rc.10 — experimental live master CLAP insert
 - Persistent stereo CLAP worker, fixed-size float protocol, bounded nonblocking audio queues.
 - Latency-aligned dry bypass/fallback and worker timeout/reaping; session-only master preview.
-- Persistent native fixture stream and queue deadline tests.
+- Persistent native fixture stream, full parent/worker pipeline fixture and queue deadline tests; independent failure flags for restarted workers.
 
 
 ## 1.0.0-rc.9 — offline CLAP instruments

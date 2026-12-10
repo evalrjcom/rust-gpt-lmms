@@ -136,6 +136,9 @@ fn plugin_worker()->Option<Result<(),String>>{
         Some("--clap-params")=>Some((||{if args.len()!=5{return Err("Invalid parameter arguments".into());}
             let path=std::path::Path::new(&args[2]);let index=args[3].to_str().and_then(|s|s.parse::<u32>().ok()).ok_or("Invalid plugin index")?;
             let params=unsafe{clap_effect::parameters(path,index)}?;let data=serde_json::to_vec(&params).map_err(|e|e.to_string())?;std::fs::write(&args[4],data).map_err(|e|e.to_string())})()),
+        Some("--clap-live-fixture-test")=>Some((||{if args.len()!=3{return Err("Invalid live fixture test arguments".into());}
+            let config=live_insert::Config{path:PathBuf::from(&args[2]),index:0,name:"Test fixture".into(),bypass:Arc::new(std::sync::atomic::AtomicBool::new(false)),failed:Arc::new(std::sync::atomic::AtomicBool::new(false))};
+            live_insert::Insert::test_fixture(&config)})()),
         Some("--clap-stream")=>Some((||{if args.len()!=4{return Err("Invalid stream arguments".into());}let path=std::path::Path::new(&args[2]);let index=args[3].to_str().and_then(|s|s.parse::<u32>().ok()).ok_or("Invalid plugin index")?;
             unsafe{clap_effect::stream_effect(path,index,&mut std::io::stdin().lock(),&mut std::io::stdout().lock())}})()),
         Some("--clap-instrument")=>Some((||{if args.len()!=6{return Err("Invalid instrument arguments".into());}
@@ -779,7 +782,7 @@ fn desktop_main(){
                 Msg::AudioSlot(i)=>st.audio_slot=i.min(AUDIO_SLOTS-1),
                 Msg::LiveClapSelect=>{if st.recording{status.set_label("Finish recording first");}else{match select_live_clap(){Ok(Some(c))=>{if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);st.live_clap=Some(c);status.set_label("Live master CLAP selected; press Play to start worker");},Ok(None)=>{},Err(e)=>status.set_label(&e)}}}
                 Msg::LiveClapBypass=>if let Some(c)=&st.live_clap{let v=!c.bypass.load(Ordering::Relaxed);c.bypass.store(v,Ordering::Release);status.set_label(if v{"Master insert bypassed"}else{"Master insert enabled"});},
-                Msg::LiveClapRemove=>{if let Some(a)=audio.as_mut(){a.stop();}st.live_clap=None;st.playhead.store(0,Ordering::Relaxed);status.set_label("Master insert removed");}
+                Msg::LiveClapRemove=>{if st.recording{status.set_label("Finish recording first");}else if st.live_clap.take().is_some(){if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);status.set_label("Master insert removed");}}
                 Msg::ClapInstrument=>{
                     if st.recording{status.set_label("Finish recording first");}
                     else if st.p.tracks[t].clip(aslot).is_some()&&dialog::choice2_default("Replace selected audio clip with rendered instrument?","Cancel","Render","")!=Some(1){}
@@ -803,6 +806,10 @@ fn desktop_main(){
                 Msg::Play => {
                     if audio.is_none(){ audio=Audio::new().ok(); }
                     if let Some(a)=audio.as_mut() {
+                        // A previous worker may still be reaping after Stop.
+                        // Use a new failure flag per playback so old workers cannot
+                        // change the current insert's status.
+                        if let Some(c)=st.live_clap.as_mut(){c.failed=Arc::new(std::sync::atomic::AtomicBool::new(false));}
                         match a.play(shared.clone(),current_mode,looping.value(),st.meters.clone(),st.active.clone(),st.record_gate.clone(),st.live_clap.as_ref()) {
                             Ok(position)=>{st.playhead=position;status.set_label(&format!("Playing {current_mode:?} • Live editing enabled"));}
                             Err(e)=>status.set_label(&format!("Playback failed: {e}")),

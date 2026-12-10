@@ -68,6 +68,24 @@ impl Insert{
         Self{tx,rx,stop,failed,bypass,dry:Box::new([SILENCE;BLOCKS]),delay:vec![[0.;2];latency],delay_pos:0,latency,input:SILENCE,wet:SILENCE,output:SILENCE,pending:None,seq:0,at:0}
     }
     pub fn tail_frames(&self)->usize{BLOCKS*N+self.latency}
+    pub fn test_fixture(config:&Config)->Result<(),String>{
+        let mut insert=Self::start(config)?;
+        // Pace the test so the protocol actually has time to complete on
+        // loaded CI runners. This is a functional test, not a latency benchmark.
+        if insert.latency!=7{return Err("Expected delayed gain fixture".into());}
+        let latency=insert.tail_frames();
+        for n in 0..latency+N*2{
+            if n%N==0&&n>0{std::thread::sleep(Duration::from_millis(15));}
+            let y=insert.frame([0.5,-0.25]);
+            let expected=if n<latency{[0.;2]}else{[0.25,-0.125]};
+            if y!=expected{return Err(format!("Live worker frame {n}: expected {expected:?}, got {y:?}"));}
+        }
+        config.bypass.store(true,Ordering::Release);
+        for n in 0..N{if insert.at==0{std::thread::sleep(Duration::from_millis(15));}
+            if insert.frame([0.5,-0.25])!=[0.5,-0.25]{return Err(format!("Bypass mismatch at {n}"));}}
+        if config.failed.load(Ordering::Acquire){return Err("Unexpected dry fallback".into());}
+        Ok(())
+    }
     fn pick_block(&mut self){
         let ring=(self.seq%BLOCKS as u64)as usize;
         self.output=self.dry[ring];self.wet=self.output;

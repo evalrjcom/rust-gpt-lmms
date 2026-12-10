@@ -59,3 +59,9 @@ fn fixture_worker_lifecycle_and_audio(){
     assert_eq!(b[..7],[[0.25,-0.125];7]);assert_eq!(b[7..],[[0.;2];STREAM_BLOCK-7]);
     drop(input);assert!(child.wait().unwrap().success());
 }
+
+#[test]fn parent_live_pipeline_with_native_fixture(){
+    let Some(path)=std::env::var_os("RGM_CLAP_FIXTURE")else{return;};
+    let path=std::fs::canonicalize(path).unwrap();
+    assert!(std::process::Command::new(env!("CARGO_BIN_EXE_rust-gpt-lmms")).arg("--clap-live-fixture-test").arg(path).status().unwrap().success());
+}

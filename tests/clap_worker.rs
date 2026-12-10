@@ -14,7 +14,7 @@ fn fixture_worker_lifecycle_and_audio(){
     let params=temp.path().join("params.json");let settings=temp.path().join("settings.rgpreset");
     assert!(std::process::Command::new(app).arg("--clap-params").arg(&path).arg("0").arg(&params).status().unwrap().success());
     let params:Vec<rust_gpt_lmms::clap_effect::Parameter>=rust_gpt_lmms::clap_effect::read_json(&params).unwrap();assert_eq!(params[0].id,17);assert_eq!(params[0].value,0.5);
-    let mut config=rust_gpt_lmms::clap_effect::Settings{plugin_id:d[0].id.clone(),values:vec![(17,0.25)],wet:0.5,native_state:None};
+    let mut config=rust_gpt_lmms::clap_effect::Settings{automation:Vec::new(),plugin_id:d[0].id.clone(),values:vec![(17,0.25)],wet:0.5,native_state:None};
     rust_gpt_lmms::clap_effect::save_settings(&settings,&config).unwrap();
     assert!(std::process::Command::new(app).arg("--clap-render").arg(&path).arg("0").arg(&input).arg(&output).arg(&settings).status().unwrap().success());
     assert_eq!(read_pcm(&output).unwrap(),vec![[12500,-10000];777]);
@@ -71,7 +71,7 @@ fn fixture_worker_lifecycle_and_audio(){
     let Some(path)=std::env::var_os("RGM_CLAP_FIXTURE")else{return;};let path=std::fs::canonicalize(path).unwrap();
     let tmp=tempfile::tempdir().unwrap();let project=tmp.path().join("song.rgm");let output=tmp.path().join("master.wav");let preset=tmp.path().join("preset.rgpreset");
     let mut p=Project::demo();p.bpm=240;p.save(&project).unwrap();
-    let s=Settings{plugin_id:"org.rgm.fixture.gain".into(),values:vec![(17,0.25)],wet:0.5,native_state:None};save_settings(&preset,&s).unwrap();
+    let s=Settings{automation:Vec::new(),plugin_id:"org.rgm.fixture.gain".into(),values:vec![(17,0.25)],wet:0.5,native_state:None};save_settings(&preset,&s).unwrap();
     let app=env!("CARGO_BIN_EXE_rust-gpt-lmms");
     assert!(std::process::Command::new(app).arg("--clap-master-export").arg(&path).arg("0").arg(&project).arg("pattern").arg(&output).arg(&preset).status().unwrap().success());
     let actual=hound::WavReader::open(&output).unwrap().samples::<i16>().collect::<Result<Vec<_>,_>>().unwrap();
@@ -87,7 +87,7 @@ fn fixture_worker_lifecycle_and_audio(){
     let Some(path)=std::env::var_os("RGM_CLAP_FIXTURE")else{return;};let path=std::fs::canonicalize(path).unwrap();
     let tmp=tempfile::tempdir().unwrap();let project=tmp.path().join("song.rgm");let output=tmp.path().join("channel.wav");let preset=tmp.path().join("preset.rgpreset");
     let mut p=Project::demo();p.bpm=240;p.metronome=false;p.tracks[0].fx.bus=1;p.tracks[0].fx.reverb_send=0.25;p.save(&project).unwrap();
-    let s=Settings{plugin_id:"org.rgm.fixture.gain".into(),values:vec![(17,0.25)],wet:0.5,native_state:None};save_settings(&preset,&s).unwrap();
+    let s=Settings{automation:Vec::new(),plugin_id:"org.rgm.fixture.gain".into(),values:vec![(17,0.25)],wet:0.5,native_state:None};save_settings(&preset,&s).unwrap();
     let app=env!("CARGO_BIN_EXE_rust-gpt-lmms");
     assert!(std::process::Command::new(app).arg("--clap-channel-export").arg(&path).arg("0").arg(&project).arg("pattern").arg("0").arg(&output).arg(&preset).status().unwrap().success());
     let actual=hound::WavReader::open(&output).unwrap().samples::<i16>().collect::<Result<Vec<_>,_>>().unwrap();
@@ -102,7 +102,7 @@ fn fixture_worker_lifecycle_and_audio(){
     let Some(path)=std::env::var_os("RGM_CLAP_FIXTURE")else{return;};let path=std::fs::canonicalize(path).unwrap();
     let tmp=tempfile::tempdir().unwrap();let project=tmp.path().join("song.rgm");let output=tmp.path().join("rack.wav");let request=tmp.path().join("rack.json");
     let mut p=Project::demo();p.bpm=240;p.metronome=false;p.tracks[0].fx.bus=1;p.save(&project).unwrap();
-    let settings=Settings{plugin_id:"org.rgm.fixture.gain".into(),values:vec![(17,0.25)],wet:0.5,native_state:None};
+    let settings=Settings{automation:Vec::new(),plugin_id:"org.rgm.fixture.gain".into(),values:vec![(17,0.25)],wet:0.5,native_state:None};
     let rack:Vec<_>=[Some(0),Some(1),None].into_iter().map(|track|RackSpec{vst3:false,path:path.clone(),index:0,track,instrument:false,settings:Some(settings.clone())}).collect();
     std::fs::write(&request,serde_json::to_vec(&rack).unwrap()).unwrap();
     let app=env!("CARGO_BIN_EXE_rust-gpt-lmms");
@@ -152,7 +152,7 @@ fn fixture_worker_lifecycle_and_audio(){
     let Some(path)=std::env::var_os("RGM_CLAP_FIXTURE")else{return;};let path=std::fs::canonicalize(path).unwrap();
     let tmp=tempfile::tempdir().unwrap();let project=tmp.path().join("song.rgm");let output=tmp.path().join("rack.wav");let request=tmp.path().join("rack.json");
     let mut p=Project::demo();p.bpm=240;p.metronome=false;p.save(&project).unwrap();
-    let settings=Settings{plugin_id:"org.rgm.fixture.instrument".into(),values:vec![(17,0.25)],wet:1.,native_state:None};
+    let settings=Settings{automation:Vec::new(),plugin_id:"org.rgm.fixture.instrument".into(),values:vec![(17,0.25)],wet:1.,native_state:None};
     let rack:Vec<_>=[0,1].into_iter().map(|track|RackSpec{vst3:false,path:path.clone(),index:1,track:Some(track),instrument:true,settings:Some(settings.clone())}).collect();
     std::fs::write(&request,serde_json::to_vec(&rack).unwrap()).unwrap();
     let app=env!("CARGO_BIN_EXE_rust-gpt-lmms");
@@ -181,7 +181,7 @@ fn fixture_worker_lifecycle_and_audio(){
     use base64::{Engine as _,engine::general_purpose::STANDARD};
     let Some(path)=std::env::var_os("RGM_CLAP_FIXTURE")else{return;};let path=std::fs::canonicalize(path).unwrap();
     let temp=tempfile::tempdir().unwrap();let input=temp.path().join("in.json");let output=temp.path().join("out.json");
-    let settings=Settings{plugin_id:"org.rgm.fixture.gain".into(),values:vec![(17,0.25)],wet:0.5,native_state:None};save_settings(&input,&settings).unwrap();
+    let settings=Settings{automation:Vec::new(),plugin_id:"org.rgm.fixture.gain".into(),values:vec![(17,0.25)],wet:0.5,native_state:None};save_settings(&input,&settings).unwrap();
     let app=env!("CARGO_BIN_EXE_rust-gpt-lmms");
     assert!(std::process::Command::new(app).arg("--clap-editor-fixture").arg(&path).arg("0").arg(&input).arg(&output).status().unwrap().success());
     let result:Settings=read_json(&output).unwrap();assert_eq!(result.plugin_id,settings.plugin_id);assert_eq!(result.wet,0.5);assert!(result.values.is_empty());

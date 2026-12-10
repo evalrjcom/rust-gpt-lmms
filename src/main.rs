@@ -149,7 +149,7 @@ fn plugin_worker()->Option<Result<(),String>>{
         Some("--vst3-live-fixture-test")=>Some((||{
             if args.len()!=3{return Err("Invalid VST3 fixture arguments".into());}
             let path=PathBuf::from(&args[2]);let d=unsafe{rust_gpt_lmms::vst3_effect::scan(&path)}?.into_iter().next().ok_or("Missing fixture class")?;
-            let settings=clap_effect::Settings{plugin_id:d.id,values:Vec::new(),wet:1.,native_state:None};
+            let settings=clap_effect::Settings{automation:Vec::new(),plugin_id:d.id,values:Vec::new(),wet:1.,native_state:None};
             let c=live_insert::Config{path,index:d.index as u32,name:d.name,track:None,instrument:false,vst3:true,held:live_insert::empty_held(),settings:Some(settings),bypass:Arc::new(std::sync::atomic::AtomicBool::new(false)),failed:Arc::new(std::sync::atomic::AtomicBool::new(false))};
             live_insert::Insert::test_fixture(&c)
         })()),
@@ -262,16 +262,16 @@ fn select_live_clap(selected:usize)->Result<Option<live_insert::Config>,String>{
         let Some(v)=dialog::input_default(&format!("Choose effect index:\n{names}"),&plugins[0].index.to_string())else{return Ok(None);};v.trim().parse::<u32>().map_err(|_|"Invalid plugin index")?};
     let d=plugins.iter().find(|p|p.index==index).ok_or("Plugin not listed")?;
     let mut settings=match dialog::choice2_default("Native plugin settings","Cancel","Use defaults","Load preset"){
-        Some(1)=>clap_effect::Settings{plugin_id:d.id.clone(),values:Vec::new(),wet:1.,native_state:None},
+        Some(1)=>clap_effect::Settings{automation:Vec::new(),plugin_id:d.id.clone(),values:Vec::new(),wet:1.,native_state:None},
         Some(2)=>{let Some(p)=file(false,"*.rgpreset")else{return Ok(None);};clap_effect::read_json(&p)?},
         _=>return Ok(None)
     };
-    settings.validate()?;if settings.plugin_id!=d.id{return Err("Preset belongs to another plugin".into());}
+    settings.validate_clap()?;if settings.plugin_id!=d.id{return Err("Preset belongs to another plugin".into());}
     if settings.native_state.is_some()&&dialog::choice2_default("Native plugin state can execute plugin code. Load only trusted state.","Cancel","Load state","")!=Some(1){return Ok(None);}
     if instrument{settings.wet=1.;}else{
         let Some(wet)=dialog::input_default("Effect wet mix (0–100 percent)",&format!("{:.2}",settings.wet*100.))else{return Ok(None);};
         settings.wet=wet.trim().parse::<f64>().map_err(|_|"Invalid wet mix")?/100.;
-    }settings.validate()?;if vst3{rust_gpt_lmms::vst3_effect::validate_settings(&settings,instrument)?;}
+    }settings.validate()?;if vst3{rust_gpt_lmms::vst3_effect::validate_settings(&settings,instrument)?;}else{settings.validate_clap()?;}
     Ok(Some(live_insert::Config{path,index,name:d.name.clone(),track,instrument,vst3,held:live_insert::empty_held(),settings:Some(settings),bypass:Arc::new(std::sync::atomic::AtomicBool::new(false)),failed:Arc::new(std::sync::atomic::AtomicBool::new(false))}))
 }
 // Keep project state and generated audio temporary; install only a successful
@@ -385,7 +385,7 @@ fn apply_clap_effect(clip:&AudioClip)->Result<Option<AudioClip>,String>{
     let params_path=tmp.path().join("params.json");let config=tmp.path().join("config.json");
     run_worker(&[OsStr::new("--clap-params"),path.as_os_str(),OsStr::new(&index.to_string()),params_path.as_os_str()])?;
     let params:Vec<Parameter>=clap_effect::read_json(&params_path)?;
-    let mut settings=Settings{plugin_id:d.id.clone(),values:Vec::new(),wet:1.,native_state:None};
+    let mut settings=Settings{automation:Vec::new(),plugin_id:d.id.clone(),values:Vec::new(),wet:1.,native_state:None};
     match dialog::choice2_default("CLAP effect settings","Cancel","Edit values","Load preset"){
         Some(1)=>{
             let mut rows=params.iter().take(24).map(|p|format!("{}: {} [{:.4}..{:.4}] current {:.4}",p.id,p.name.chars().take(35).collect::<String>(),p.min,p.max,p.value)).collect::<Vec<_>>();
@@ -522,7 +522,20 @@ fn vst3_editor_worker()->Result<(),String>{
         let removed=view.removed();window.hide();controls.hide();if removed!=kResultOk{return Err("Native editor removal failed".into());}
         Ok(if accepted{Some(Vec::new())}else{None})
     })}?;
-    if let Some(result)=result{clap_effect::save_settings(std::path::Path::new(&args[5]),&result)?;}Ok(())
+    if let Some(mut result)=result{
+        let existing=result.automation.iter().map(|p|format!("{}:{}={}",p.frame as f64/rust_gpt_lmms::RATE as f64,p.id,p.value)).collect::<Vec<_>>().join(", ");
+        let choice=dialog::choice2_default("VST3 automation: seconds from playback/export start; normalized values. Points repeat on a new transport start.","Keep points","Edit points","Clear points");
+        if choice==Some(2){result.automation.clear();}
+        else if choice==Some(1){if let Some(text)=dialog::input_default("Automation: seconds:ID=value, separated by commas (example 0:17=0.25, 2:17=0.75)",&existing){
+            let mut points=Vec::new();for item in text.split(',').map(str::trim).filter(|s|!s.is_empty()){
+                let (time,rest)=item.split_once(':').ok_or("Use seconds:ID=value")?;let (id,value)=rest.split_once('=').ok_or("Use seconds:ID=value")?;
+                let time=time.trim().parse::<f64>().map_err(|_|"Invalid automation time")?;
+                if !time.is_finite()||!(0.0..=3600.).contains(&time){return Err("Invalid automation time".into());}
+                points.push(clap_effect::AutomationPoint{frame:(time*rust_gpt_lmms::RATE as f64).round()as u64,id:id.trim().parse().map_err(|_|"Invalid automation parameter")?,value:value.trim().parse().map_err(|_|"Invalid automation value")?});
+            }points.sort_by_key(|p|(p.frame,p.id));result.automation=points;
+        }}
+        vst3_effect::validate_settings(&result,false)?;clap_effect::save_settings(std::path::Path::new(&args[5]),&result)?;
+    }Ok(())
 }
 fn edit_native_config(c:&live_insert::Config)->Result<Option<rust_gpt_lmms::clap_effect::Settings>,String>{
     use std::ffi::OsStr;use rust_gpt_lmms::clap_effect;
@@ -531,7 +544,7 @@ fn edit_native_config(c:&live_insert::Config)->Result<Option<rust_gpt_lmms::clap
     clap_effect::save_settings(&old,input)?;let index=c.index.to_string();
     run_worker_timeout(&[OsStr::new(if c.vst3{"--vst3-editor"}else{"--clap-editor"}),c.path.as_os_str(),OsStr::new(&index),old.as_os_str(),new.as_os_str()],600)?;
     if !new.is_file(){return Ok(None);}
-    let result:clap_effect::Settings=clap_effect::read_json(&new)?;result.validate()?;
+    let result:clap_effect::Settings=clap_effect::read_json(&new)?;if c.vst3{rust_gpt_lmms::vst3_effect::validate_settings(&result,c.instrument)?;}else{result.validate_clap()?;}
     if result.plugin_id!=input.plugin_id||result.wet!=input.wet{return Err("Editor returned incompatible settings".into());}Ok(Some(result))
 }
 fn main() {

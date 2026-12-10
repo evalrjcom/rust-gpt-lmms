@@ -22,7 +22,7 @@ use rust_gpt_lmms::{clap_effect::{read_pcm,write_pcm,read_json},vst3_effect::Des
     assert!(Command::new(app).arg("--vst3-scan").arg(&path).arg(&scan).status().unwrap().success());
     let list:Vec<Descriptor>=read_json(&scan).unwrap();let d=&list[1];
     assert!(Command::new(app).arg("--vst3-live-fixture-test").arg(&path).status().unwrap().success());
-    let settings=Settings{plugin_id:d.id.clone(),values:Vec::new(),wet:1.,native_state:Some(STANDARD.encode(0.25f32.to_le_bytes()))};
+    let settings=Settings{automation:Vec::new(),plugin_id:d.id.clone(),values:Vec::new(),wet:1.,native_state:Some(STANDARD.encode(0.25f32.to_le_bytes()))};
     let config=tmp.path().join("settings.json");clap_effect::save_settings(&config,&settings).unwrap();
     let mut child=Command::new(app).arg("--vst3-instrument-stream").arg(&path).arg("1").arg(&config).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut input=child.stdin.take().unwrap();let mut output=child.stdout.take().unwrap();let mut hello=[0;8];output.read_exact(&mut hello).unwrap();assert_eq!(&hello[..4],b"RGM1");
@@ -46,13 +46,14 @@ use rust_gpt_lmms::{clap_effect::{read_pcm,write_pcm,read_json},vst3_effect::Des
     let Some(path)=std::env::var_os("RGM_VST3_FIXTURE")else{return;};let path=std::fs::canonicalize(path).unwrap();let tmp=tempfile::tempdir().unwrap();
     let app=env!("CARGO_BIN_EXE_rust-gpt-lmms");let scan=tmp.path().join("scan.json");let input=tmp.path().join("in.json");let preset=tmp.path().join("out.json");
     assert!(Command::new(app).arg("--vst3-scan").arg(&path).arg(&scan).status().unwrap().success());
-    let list:Vec<Descriptor>=read_json(&scan).unwrap();let original=Settings{plugin_id:list[1].id.clone(),values:Vec::new(),wet:1.,native_state:None};save_settings(&input,&original).unwrap();
+    let list:Vec<Descriptor>=read_json(&scan).unwrap();let original=Settings{automation:Vec::new(),plugin_id:list[1].id.clone(),values:Vec::new(),wet:1.,native_state:None};save_settings(&input,&original).unwrap();
     assert!(Command::new(app).arg("--vst3-configure-fixture").arg(&path).arg("1").arg(&input).arg(&preset).status().unwrap().success());
     let mut s:Settings=read_json(&preset).unwrap();assert_eq!(s.values,vec![(17,0.25)]);assert!(s.native_state.is_some());
     // Override captured state with a normalized processor parameter event.
-    s.values=vec![(17,0.75)];save_settings(&preset,&s).unwrap();
+    s.values=vec![(17,0.75)];s.automation=vec![rust_gpt_lmms::clap_effect::AutomationPoint{frame:19,id:17,value:0.25},rust_gpt_lmms::clap_effect::AutomationPoint{frame:256,id:17,value:0.5}];save_settings(&preset,&s).unwrap();
     let mut child=Command::new(app).arg("--vst3-instrument-stream").arg(&path).arg("1").arg(&preset).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut tx=child.stdin.take().unwrap();let mut rx=child.stdout.take().unwrap();let mut hello=[0;8];rx.read_exact(&mut hello).unwrap();
-    write_note_block(&mut tx,&[NoteEvent{time:0,key:60,velocity:127}]).unwrap();assert_eq!(read_block(&mut rx).unwrap().unwrap()[0],[0.375;2]);
+    write_note_block(&mut tx,&[NoteEvent{time:0,key:60,velocity:127}]).unwrap();let block=read_block(&mut rx).unwrap().unwrap();assert_eq!(block[0],[0.375;2]);assert_eq!(block[18],[0.375;2]);assert_eq!(block[19],[0.125;2]);
+    write_note_block(&mut tx,&[]).unwrap();assert_eq!(read_block(&mut rx).unwrap().unwrap()[0],[0.25;2]);
     drop(tx);assert!(child.wait().unwrap().success());
 }

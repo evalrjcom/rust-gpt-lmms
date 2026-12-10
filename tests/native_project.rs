@@ -1,6 +1,6 @@
 use rust_gpt_lmms::{Project,clap_effect::{SavedInsert,Settings,Descriptor,resolve_saved_insert}};
 use std::sync::Arc;
-fn insert()->SavedInsert{SavedInsert{vst3:false,track:Some(3),instrument:true,name:"Portable instrument".into(),settings:Settings{plugin_id:"test.portable.instrument".into(),values:vec![(17,0.25)],wet:1.,native_state:Some("AQIDBA==".into())},bypass:false}}
+fn insert()->SavedInsert{SavedInsert{vst3:false,track:Some(3),instrument:true,name:"Portable instrument".into(),settings:Settings{automation:Vec::new(),plugin_id:"test.portable.instrument".into(),values:vec![(17,0.25)],wet:1.,native_state:Some("AQIDBA==".into())},bypass:false}}
 #[test]fn native_rack_project_roundtrip_without_paths(){
     let dir=tempfile::tempdir().unwrap();let path=dir.path().join("portable.rgm");let mut p=Project::demo();p.native_rack=Arc::new(vec![insert()]);
     p.save(&path).unwrap();let saved=std::fs::read_to_string(&path).unwrap();let json:serde_json::Value=serde_json::from_str(&saved).unwrap();

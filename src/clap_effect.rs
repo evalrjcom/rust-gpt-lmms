@@ -26,8 +26,14 @@ pub struct Descriptor{pub index:u32,pub id:String,pub name:String}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Parameter{pub id:u32,pub name:String,pub min:f64,pub max:f64,pub value:f64,pub stepped:bool}
 #[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
-pub struct Settings{pub plugin_id:String,pub values:Vec<(u32,f64)>,pub wet:f64,#[serde(default,skip_serializing_if="Option::is_none")]pub native_state:Option<String>}
-impl Settings{pub fn validate(&self)->Result<(),String>{if let Some(state)=&self.native_state{decode_state(state)?;}if self.plugin_id.len()>4096||self.values.len()>256||!self.wet.is_finite()||!(0.0..=1.).contains(&self.wet)||self.values.iter().any(|(_,v)|!v.is_finite()){return Err("Invalid effect settings".into());}let mut ids=std::collections::HashSet::new();if self.values.iter().any(|(id,_)|!ids.insert(*id)){return Err("Duplicate parameter ID".into());}Ok(())}}
+pub struct Settings{pub plugin_id:String,pub values:Vec<(u32,f64)>,pub wet:f64,#[serde(default,skip_serializing_if="Option::is_none")]pub native_state:Option<String>,#[serde(default,skip_serializing_if="Vec::is_empty")]pub automation:Vec<AutomationPoint>}
+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutomationPoint{pub frame:u64,pub id:u32,pub value:f64}
+impl Settings{pub fn validate(&self)->Result<(),String>{if let Some(state)=&self.native_state{decode_state(state)?;}if self.plugin_id.len()>4096||self.values.len()>256||!self.wet.is_finite()||!(0.0..=1.).contains(&self.wet)||self.values.iter().any(|(_,v)|!v.is_finite()){return Err("Invalid effect settings".into());}let mut ids=std::collections::HashSet::new();if self.values.iter().any(|(id,_)|!ids.insert(*id)){return Err("Duplicate parameter ID".into());}
+    if self.automation.len()>4096||self.automation.iter().any(|p|p.frame>super::RATE as u64*3600||!p.value.is_finite())||self.automation.windows(2).any(|w|(w[0].frame,w[0].id)>=(w[1].frame,w[1].id)){return Err("Invalid automation points: sort by frame/ID, no duplicates, maximum 4096".into());}Ok(())}
+    pub fn validate_clap(&self)->Result<(),String>{self.validate()?;if !self.automation.is_empty(){return Err("Timeline parameter automation currently requires VST3".into());}Ok(())}
+}
 pub fn read_json<T:serde::de::DeserializeOwned>(path:&Path)->Result<T,String>{use std::io::Read;let mut b=Vec::new();std::fs::File::open(path).map_err(|e|e.to_string())?.take(2*1024*1024+1).read_to_end(&mut b).map_err(|e|e.to_string())?;if b.len()>2*1024*1024{return Err("Settings file too large".into());}serde_json::from_slice(&b).map_err(|e|e.to_string())}
 pub fn save_settings(path:&Path,s:&Settings)->Result<(),String>{use std::io::Write;s.validate()?;let dir=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));let mut f=tempfile::NamedTempFile::new_in(dir).map_err(|e|e.to_string())?;serde_json::to_writer_pretty(f.as_file_mut(),s).map_err(|e|e.to_string())?;f.flush().map_err(|e|e.to_string())?;f.as_file().sync_all().map_err(|e|e.to_string())?;f.persist(path).map_err(|e|e.to_string())?;Ok(())}
 
@@ -378,7 +384,7 @@ unsafe fn effect_blocks(path:&Path,index:u32,settings:Option<&Settings>,mut next
     let host=host_for(&mut requests);let mut instance=instance_for(factory,&host,&d.id)?;
     let p=instance.raw;let raw=&*p;
     let mut parameter_events=Vec::new();
-    if let Some(s)=settings{s.validate()?;if s.plugin_id!=d.id{return Err("Preset belongs to another plugin".into());}if let Some(state)=&s.native_state{load_state(p,state)?;}
+    if let Some(s)=settings{s.validate_clap()?;if s.plugin_id!=d.id{return Err("Preset belongs to another plugin".into());}if let Some(state)=&s.native_state{load_state(p,state)?;}
         let info=parameter_info(p)?;for &(id,v) in &s.values{let (meta,cookie)=info.iter().find(|(x,_)|x.id==id).ok_or("Unknown parameter")?;
             if v<meta.min||v>meta.max||(meta.stepped&&v.fract()!=0.){return Err("Parameter out of range".into());}
             parameter_events.push(clap_event_param_value{header:clap_event_header{size:std::mem::size_of::<clap_event_param_value>()as u32,time:0,space_id:CLAP_CORE_EVENT_SPACE_ID,type_:CLAP_EVENT_PARAM_VALUE,flags:0},param_id:id,cookie:*cookie,note_id:-1,port_index:-1,channel:-1,key:-1,value:v});}}
@@ -511,7 +517,7 @@ pub fn validate_saved_rack(rack:&[SavedInsert])->Result<(),String>{
            (item.instrument&&(item.track.is_none()||item.settings.wet!=1.)){
             return Err("Invalid saved native insert".into());
         }
-        item.settings.validate()?;if item.vst3{super::vst3_effect::validate_settings(&item.settings,item.instrument)?;}
+        if item.vst3{super::vst3_effect::validate_settings(&item.settings,item.instrument)?;}else{item.settings.validate_clap()?;}
     }Ok(())
 }
 /// Resolve stable descriptor ID, never a serialized library path or index.
@@ -524,7 +530,7 @@ pub fn resolve_saved_insert<'a>(item:&SavedInsert,descriptors:&'a[Descriptor])->
 pub fn validate_rack(rack:&[RackSpec])->Result<(),String>{
     if rack.len()>MAX_INSERTS{return Err("Maximum four native inserts".into());}
     let mut seen=std::collections::HashSet::new();
-    for x in rack{if (x.instrument&&(x.track.is_none()||x.settings.as_ref().is_some_and(|s|s.wet!=1.)))||x.track.is_some_and(|i|i>=super::TRACKS)||!seen.insert(x.track){return Err("Invalid or duplicate insert target".into());}if let Some(s)=&x.settings{s.validate()?;}if x.vst3{super::vst3_effect::validate_settings(x.settings.as_ref().ok_or("Missing VST3 identity")?,x.instrument)?;}}
+    for x in rack{if (x.instrument&&(x.track.is_none()||x.settings.as_ref().is_some_and(|s|s.wet!=1.)))||x.track.is_some_and(|i|i>=super::TRACKS)||!seen.insert(x.track){return Err("Invalid or duplicate insert target".into());}if let Some(s)=&x.settings{if x.vst3{s.validate()?;}else{s.validate_clap()?;}}if x.vst3{super::vst3_effect::validate_settings(x.settings.as_ref().ok_or("Missing VST3 identity")?,x.instrument)?;}}
     Ok(())
 }
 // Aligned float stream used for each offline pass. Memory scales with latency,
@@ -647,7 +653,7 @@ unsafe fn instrument_blocks(path:&Path,index:u32,settings:Option<&Settings>,mut 
     // Parameter flush occurs while inactive, on the plugin's main thread.
     // Native state is restored before parameters and before activation.
     if let Some(s)=settings{
-        s.validate()?;if s.plugin_id!=d.id||s.wet!=1.{return Err("Instrument preset identity or wet value mismatch".into());}
+        s.validate_clap()?;if s.plugin_id!=d.id||s.wet!=1.{return Err("Instrument preset identity or wet value mismatch".into());}
         if let Some(state)=&s.native_state{load_state(p,state)?;}
         let info=parameter_info(p)?;let mut values=Vec::new();
         for &(id,v) in &s.values{
@@ -813,7 +819,7 @@ pub mod editor {
     /// Trusted native code only, in the editor worker on its main thread.
     /// Pump must process native window messages and return a user decision.
     pub unsafe fn edit(path:&Path,index:u32,settings:&Settings,mut pump:impl FnMut()->Action)->Result<Option<Settings>,String>{
-        settings.validate()?;
+        settings.validate_clap()?;
         let entry=Entry::open(path)?;let factory=entry.factory()?;
         let d=list(factory)?.into_iter().find(|d|d.index==index).ok_or("Plugin index unavailable")?;
         if d.id!=settings.plugin_id{return Err("Plugin identity mismatch".into());}
@@ -865,6 +871,6 @@ pub mod editor {
         let native_state=save_state(p)?;
         let values=if native_state.is_some(){Vec::new()}else{parameter_info(p)?.into_iter().map(|(m,_)|(m.id,m.value)).collect()};
         if native_state.is_none()&&values.is_empty(){return Err("Plugin has no persistable state or writable parameters".into());}
-        let result=Settings{plugin_id:d.id,values,wet:settings.wet,native_state};result.validate()?;Ok(Some(result))
+        let result=Settings{plugin_id:d.id,values,wet:settings.wet,native_state,automation:Vec::new()};result.validate()?;Ok(Some(result))
     }
 }

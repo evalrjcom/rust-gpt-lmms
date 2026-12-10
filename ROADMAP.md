@@ -101,3 +101,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC22 consolidated controller, preset, editor and qualification milestone
 - RC21 verified published with all CI jobs passing. RC22 adds controller lifecycle, connection points, normalized parameter input queues, bounded combined state capture/restore, generic parameter editing, experimental fixed-size embedded VST3 editor and original controller fixture. Package hardware acceptance plan. Continuous automation and richer native editor host services, physical recording alignment, external plugin compatibility and signing remain open; do not declare stable solely from CI fixtures.
+
+### RC22 integrated corrective work
+- Correct VST3 controller COM smart-pointer parameter enumeration compile error; add normalized sample-offset automation points to persistent VST3 presets, shared live/offline block delivery, bounded validation and fixture checks. No extra version bump while RC22 is unpublished. Graphical automation, CLAP timeline automation, physical device measurements and arbitrary native GUI compatibility remain outstanding.

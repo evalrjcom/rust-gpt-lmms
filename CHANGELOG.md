@@ -206,3 +206,7 @@
 - Added selected-track mixer, transport, JSON project persistence and stereo WAV rendering.
 - Added core unit tests and Windows/Linux build automation.
 - Initial release is a source prototype; CI and audio hardware validation are required.
+
+### RC22 CI repair
+- Use COM smart-pointer controller interface for enumeration; add persistent VST3 sample-offset parameter points and exact-offset fixture tests.
+- Validate combined state envelope and bounded automation; reject unsupported CLAP timeline points instead of silently dropping them.

@@ -51,16 +51,23 @@ impl IAudioProcessorTrait for Effect{
     unsafe fn process(&self,p:*mut ProcessData)->tresult{
         if p.is_null()||!self.processing.get(){return kResultFalse;}let p=&mut *p;
         if p.numInputs!=if self.instrument{0}else{1}||p.numOutputs!=1||p.numSamples<1||p.numSamples>256{return kInvalidArgument;}
-        if !p.inputParameterChanges.is_null(){let changes=p.inputParameterChanges;let n=((*(*changes).vtbl).getParameterCount)(changes);for i in 0..n{let q=((*(*changes).vtbl).getParameterData)(changes,i);if !q.is_null()&&((*(*q).vtbl).getParameterId)(q)==17{let mut offset=0;let mut value=0.;if ((*(*q).vtbl).getPoint)(q,0,&mut offset,&mut value)==kResultOk&&offset==0{self.gain.set(value as f32);}}}}
+        let mut param_points=Vec::<(i32,f32)>::new();
+        if !p.inputParameterChanges.is_null(){let changes=p.inputParameterChanges;let n=((*(*changes).vtbl).getParameterCount)(changes);for i in 0..n{
+            let q=((*(*changes).vtbl).getParameterData)(changes,i);if !q.is_null()&&((*(*q).vtbl).getParameterId)(q)==17{
+                for k in 0..((*(*q).vtbl).getPointCount)(q){let mut offset=0;let mut value=0.;if ((*(*q).vtbl).getPoint)(q,k,&mut offset,&mut value)==kResultOk{param_points.push((offset,value as f32));}}
+            }
+        }}
+        let mut param_at=0;
+        let apply=|i:i32,at:&mut usize|{while *at<param_points.len()&&param_points[*at].0<=i{self.gain.set(param_points[*at].1);*at+=1;}};
         if self.instrument{
             if p.inputEvents.is_null(){return kInvalidArgument;}let list=p.inputEvents;let n=((*(*list).vtbl).getEventCount)(list);let mut events=Vec::new();
             for i in 0..n{let mut e:Event=std::mem::zeroed();if ((*(*list).vtbl).getEvent)(list,i,&mut e)!=kResultOk{return kResultFalse;}events.push(e);}
             let mut voices=self.voices.borrow_mut();let b=(*p.outputs).__field0.channelBuffers32;let mut at=0;
-            for i in 0..p.numSamples{while at<events.len()&&events[at].sampleOffset<=i{let e=events[at];if e.r#type==0{let n=e.__field0.noteOn;if (0..128).contains(&n.pitch){voices[n.pitch as usize]=n.velocity;}}else if e.r#type==1{let n=e.__field0.noteOff;if (0..128).contains(&n.pitch){voices[n.pitch as usize]=0.;}}at+=1;}let x=(voices.iter().sum::<f32>()*self.gain.get()*0.5).min(1.);for ch in 0..2{*(*b.add(ch)).add(i as usize)=x;}}
+            for i in 0..p.numSamples{apply(i,&mut param_at);while at<events.len()&&events[at].sampleOffset<=i{let e=events[at];if e.r#type==0{let n=e.__field0.noteOn;if (0..128).contains(&n.pitch){voices[n.pitch as usize]=n.velocity;}}else if e.r#type==1{let n=e.__field0.noteOff;if (0..128).contains(&n.pitch){voices[n.pitch as usize]=0.;}}at+=1;}let x=(voices.iter().sum::<f32>()*self.gain.get()*0.5).min(1.);for ch in 0..2{*(*b.add(ch)).add(i as usize)=x;}}
             (*p.outputs).silenceFlags=0;return kResultOk;
         }
         let a=(*p.inputs).__field0.channelBuffers32;let b=(*p.outputs).__field0.channelBuffers32;let mut state=self.delay.borrow_mut();
-        for i in 0..p.numSamples as usize{let pos=state.1;for ch in 0..2{*(*b.add(ch)).add(i)=state.0[pos][ch];state.0[pos][ch]=*(*a.add(ch)).add(i)*self.gain.get();}state.1=(pos+1)%5;}
+        for i in 0..p.numSamples as usize{apply(i as i32,&mut param_at);let pos=state.1;for ch in 0..2{*(*b.add(ch)).add(i)=state.0[pos][ch];state.0[pos][ch]=*(*a.add(ch)).add(i)*self.gain.get();}state.1=(pos+1)%5;}
         (*p.outputs).silenceFlags=0;kResultOk
     }
     unsafe fn getTailSamples(&self)->u32{0}

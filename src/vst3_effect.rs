@@ -140,13 +140,13 @@ impl IBStreamTrait for StateStream{
 
 // The host owns input parameter queues throughout each process invocation.
 // No native pointers or borrowed buffers escape the worker.
-struct ParamQueue{ id:ParamID, value:ParamValue }
+struct ParamQueue{ id:ParamID, points:Vec<(i32,ParamValue)> }
 impl Class for ParamQueue{type Interfaces=(IParamValueQueue,);}
 impl IParamValueQueueTrait for ParamQueue{
     unsafe fn getParameterId(&self)->ParamID{self.id}
-    unsafe fn getPointCount(&self)->i32{1}
+    unsafe fn getPointCount(&self)->i32{self.points.len()as i32}
     unsafe fn getPoint(&self,i:i32,offset:*mut i32,value:*mut ParamValue)->tresult{
-        if i!=0||offset.is_null()||value.is_null(){return kInvalidArgument;}*offset=0;*value=self.value;kResultOk
+        if i<0||offset.is_null()||value.is_null(){return kInvalidArgument;}let Some(&(at,v))=self.points.get(i as usize)else{return kInvalidArgument;};*offset=at;*value=v;kResultOk
     }
     unsafe fn addPoint(&self,_:i32,_:ParamValue,_:*mut i32)->tresult{kNotImplemented}
 }
@@ -157,9 +157,29 @@ impl IParameterChangesTrait for Changes{
     unsafe fn getParameterData(&self,i:i32)->*mut IParamValueQueue{if i<0{return ptr::null_mut();}self.0.get(i as usize).map_or(ptr::null_mut(),|p|p.as_ptr())}
     unsafe fn addParameterData(&self,_:*const ParamID,_:*mut i32)->*mut IParamValueQueue{ptr::null_mut()}
 }
-fn changes(values:&[(u32,f64)])->Result<ComPtr<IParameterChanges>,String>{
-    let mut queues=Vec::with_capacity(values.len());for &(id,value) in values{queues.push(ComWrapper::new(ParamQueue{id,value}).to_com_ptr::<IParamValueQueue>().ok_or("Queue creation failed")?);}
+fn changes(values:&[(u32,i32,f64)])->Result<ComPtr<IParameterChanges>,String>{
+    let mut grouped=std::collections::BTreeMap::<u32,Vec<(i32,f64)>>::new();
+    for &(id,offset,value) in values{
+        let points=grouped.entry(id).or_default();
+        if let Some(last)=points.last_mut(){if offset<last.0{return Err("Parameter offsets out of order".into());}if offset==last.0{last.1=value;continue;}}
+        points.push((offset,value));
+    }
+    let mut queues=Vec::with_capacity(grouped.len());for (id,points) in grouped{queues.push(ComWrapper::new(ParamQueue{id,points}).to_com_ptr::<IParamValueQueue>().ok_or("Queue creation failed")?);}
     ComWrapper::new(Changes(queues)).to_com_ptr::<IParameterChanges>().ok_or("Parameter changes creation failed".into())
+}
+// Frame-based automation is transport-relative and repeats only when a new
+// worker starts. Offsets are in the fixed 44.1 kHz host sample clock.
+fn block_values(s:&Settings,frame:u64,cursor:&mut usize)->Vec<(u32,i32,f64)>{
+    let mut values=Vec::new();
+    if frame==0{values.extend(s.values.iter().map(|&(id,v)|(id,0,v)));}
+    while let Some(p)=s.automation.get(*cursor){
+        if p.frame>=frame+N as u64{break;}
+        if p.frame>=frame{values.push((p.id,(p.frame-frame)as i32,p.value));}
+        *cursor+=1;
+    }values
+}
+fn validate_automation(s:&Settings,params:&[Parameter])->Result<(),String>{
+    for p in &s.automation{check_values(&[(p.id,p.value)],params)?;}Ok(())
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Parameter{pub id:u32,pub name:String,pub value:f64,pub steps:i32}
@@ -196,7 +216,7 @@ unsafe fn controller(component:&ComPtr<IComponent>,factory:&ComPtr<IPluginFactor
     }}
     Ok(Some(result))
 }
-unsafe fn parameters(c:&IEditController)->Result<Vec<Parameter>,String>{
+unsafe fn parameters(c:&ComPtr<IEditController>)->Result<Vec<Parameter>,String>{
     let n=c.getParameterCount();if !(0..=16384).contains(&n){return Err("Invalid VST3 parameter count".into());}
     let mut out=Vec::new();
     for i in 0..n{let mut info:ParameterInfo=std::mem::zeroed();if c.getParameterInfo(i,&mut info)!=kResultOk{continue;}
@@ -209,7 +229,8 @@ unsafe fn parameters(c:&IEditController)->Result<Vec<Parameter>,String>{
     }Ok(out)
 }
 fn check_values(values:&[(u32,f64)],params:&[Parameter])->Result<(),String>{
-    for &(id,v) in values{let p=params.iter().find(|p|p.id==id).ok_or("Unknown or non-writable VST3 parameter")?;
+    let mut seen=std::collections::HashSet::new();
+    for &(id,v) in values{if !seen.insert(id){return Err("Duplicate VST3 parameter ID".into());}let p=params.iter().find(|p|p.id==id).ok_or("Unknown or non-writable VST3 parameter")?;
         if !v.is_finite()||!(0.0..=1.).contains(&v)||p.steps>0&&(v*p.steps as f64-(v*p.steps as f64).round()).abs()>1e-6{return Err(format!("Invalid normalized value for {}",p.name));}
     }Ok(())
 }
@@ -255,7 +276,7 @@ pub unsafe fn configure(path:&Path,index:i32,settings:&Settings,mut edit:impl Fn
     let mut stored=None;if let Some(s)=&settings.native_state{let (bytes,c)=unpack_state(s)?;let stream=state_input(bytes)?;ok(instance.component.setState(stream.as_ptr()),"restore component state")?;stored=c;}
     let c=controller(&instance.component,&factory,&host)?.ok_or("Plugin exposes no edit controller")?;
     sync_controller(&instance.component,&c,stored,&settings.values)?;
-    let initial=parameters(&c.raw)?;let Some(edits)=edit(&c.raw,&initial)?else{return Ok(None);};
+    let initial=parameters(&c.raw)?;validate_automation(settings,&initial)?;let Some(edits)=edit(&c.raw,&initial)?else{return Ok(None);};
     // Capture normalized changes reported by GUI callbacks, not only getParamNormalized.
     let mut values=parameters(&c.raw)?.into_iter().map(|p|(p.id,p.value)).collect::<Vec<_>>();
     for (id,value) in c.handler.0.borrow().iter().copied().chain(edits){if let Some(v)=values.iter_mut().find(|v|v.0==id){v.1=value;}else{return Err("Editor reported unknown parameter".into());}}
@@ -264,10 +285,10 @@ pub unsafe fn configure(path:&Path,index:i32,settings:&Settings,mut edit:impl Fn
     let component=capture_state(|s|instance.component.getState(s))?;
     let controller_state=capture_state(|s|c.raw.getState(s))?;
     let native_state=match component{Some(bytes)=>Some(pack_state(bytes,controller_state)?),None=>{if controller_state.is_some(){return Err("Controller state cannot be persisted without component state".into());}None}};
-    let result=Settings{plugin_id:settings.plugin_id.clone(),values,wet:settings.wet,native_state};result.validate()?;Ok(Some(result))
+    let result=Settings{plugin_id:settings.plugin_id.clone(),values,wet:settings.wet,native_state,automation:settings.automation.clone()};result.validate()?;Ok(Some(result))
 }
 pub fn validate_settings(s:&Settings,instrument:bool)->Result<(),String>{
-    s.validate()?;if s.plugin_id.len()!=32||!s.plugin_id.bytes().all(|b|b.is_ascii_hexdigit())||s.values.iter().any(|(_,v)|!(0.0..=1.).contains(v))||instrument&&s.wet!=1.{return Err("Invalid VST3 settings".into());}Ok(())
+    s.validate()?;if let Some(state)=&s.native_state{unpack_state(state)?;}if s.plugin_id.len()!=32||!s.plugin_id.bytes().all(|b|b.is_ascii_hexdigit())||s.values.iter().any(|(_,v)|!(0.0..=1.).contains(v))||s.automation.iter().any(|p|!(0.0..=1.).contains(&p.value))||instrument&&s.wet!=1.{return Err("Invalid VST3 settings".into());}Ok(())
 }
 /// # Safety
 /// Trusted plugin only; load/process on a native worker. A persistent processor
@@ -285,9 +306,9 @@ pub unsafe fn blocks(path:&Path,index:i32,settings:&Settings,instrument:bool,rea
     let mut stored=None;
     if let Some(state)=&settings.native_state{let (bytes,c)=unpack_state(state)?;let stream=state_input(bytes)?;ok(instance.component.setState(stream.as_ptr()),"restore component state")?;stored=c;}
     let controller=controller(&instance.component,&factory,&host)?;
-    if let Some(c)=&controller{sync_controller(&instance.component,c,stored,&settings.values)?;}
-    else if stored.is_some()||!settings.values.is_empty(){return Err("Saved VST3 settings require an edit controller".into());}
-    let initial=changes(&settings.values)?;let mut first=true;
+    if let Some(c)=&controller{sync_controller(&instance.component,c,stored,&settings.values)?;validate_automation(settings,&parameters(&c.raw)?)?;}
+    else if stored.is_some()||!settings.values.is_empty()||!settings.automation.is_empty(){return Err("Saved VST3 settings require an edit controller".into());}
+    let mut frame=0u64;let mut cursor=0usize;
     instance.processor=Some(instance.component.cast::<IAudioProcessor>().ok_or("No VST3 audio processor")?);
     let p=instance.processor.as_ref().unwrap();
     let inputs=if instrument{0}else{1};
@@ -319,12 +340,14 @@ pub unsafe fn blocks(path:&Path,index:i32,settings:&Settings,instrument:bool,rea
         let mut output=AudioBusBuffers{numChannels:2,silenceFlags:0,__field0:AudioBusBuffers__type0{channelBuffers32:bp.as_mut_ptr()}};
         let mut data:ProcessData=std::mem::zeroed();data.processMode=mode;data.symbolicSampleSize=0;data.numSamples=N as i32;data.numInputs=inputs;data.numOutputs=1;
         data.inputs=if instrument{ptr::null_mut()}else{&mut input};data.outputs=&mut output;data.inputEvents=if instrument{events.as_ptr()}else{ptr::null_mut()};
-        if first&&!settings.values.is_empty(){data.inputParameterChanges=initial.as_ptr();}first=false;
+        let values=block_values(settings,frame,&mut cursor);
+        let parameter_changes=if values.is_empty(){None}else{Some(changes(&values)?)};
+        if let Some(c)=&parameter_changes{data.inputParameterChanges=c.as_ptr();}
         ok(p.process(&mut data),"process")?;
         if p.getLatencySamples()as usize!=delay{return Err("Dynamic VST3 latency unsupported".into());}
         let mut result=[[0.;2];N];
         for i in 0..N{for ch in 0..2{let x=if output.silenceFlags&(1<<ch)!=0{0.}else{b[ch][i]};if !x.is_finite(){return Err("Non-finite VST3 output".into());}result[i][ch]=x.clamp(-1.,1.);}}
-        pending=next(delay,Some(&result))?;
+        frame=frame.checked_add(N as u64).ok_or("VST3 sample clock overflow")?;pending=next(delay,Some(&result))?;
     }
     ok(p.setProcessing(0),"stop processing")?;instance.processing=false;
     ok(instance.component.setActive(0),"deactivate")?;instance.active=false;Ok(())
@@ -333,7 +356,7 @@ pub unsafe fn blocks(path:&Path,index:i32,settings:&Settings,instrument:bool,rea
 /// Trusted native worker only.
 pub unsafe fn process(path:&Path,index:i32,id:&str,pcm:&[[i16;2]],wet:f32)->Result<Vec<[i16;2]>,String>{
     if pcm.is_empty()||pcm.len()>super::media::MAX_AUDIO_FRAMES||!wet.is_finite()||!(0.0..=1.).contains(&wet){return Err("Invalid VST3 render request".into());}
-    let settings=Settings{plugin_id:id.into(),values:Vec::new(),wet:wet as f64,native_state:None};
+    let settings=Settings{plugin_id:id.into(),values:Vec::new(),wet:wet as f64,native_state:None,automation:Vec::new()};
     let mut result=Vec::with_capacity(pcm.len());let(mut submitted,mut processed)=(0,0);
     blocks(path,index,&settings,false,false,|delay,previous|{
         if let Some(block)=previous{for x in block{if processed>=delay&&processed-delay<pcm.len(){let dry=pcm[processed-delay];result.push(std::array::from_fn(|ch|(x[ch]*wet*32768.+dry[ch]as f32*(1.-wet)).round().clamp(i16::MIN as f32,i16::MAX as f32)as i16));}processed+=1;}}
@@ -364,4 +387,29 @@ pub unsafe fn stream(path:&Path,index:i32,settings:&Settings,instrument:bool,rea
     #[cfg(any(target_os="linux",target_os="windows"))]{std::fs::create_dir_all(binary.parent().unwrap()).unwrap();std::fs::write(&binary,b"not executed").unwrap();assert_eq!(binary_path(&bundle).unwrap(),binary.canonicalize().unwrap());}
     assert!(binary_path(Path::new("relative.vst3")).is_err());assert!(binary_path(&temp.path().join("missing.vst3")).is_err());
 }
+}
+
+#[cfg(test)]mod automation_tests{
+    use super::*;use crate::clap_effect::AutomationPoint;
+    fn settings()->Settings{Settings{plugin_id:"00112233445566778899aabbccddeeff".into(),values:vec![(17,0.5)],wet:1.,native_state:None,
+        automation:vec![AutomationPoint{frame:0,id:17,value:0.25},AutomationPoint{frame:255,id:17,value:0.75},AutomationPoint{frame:256,id:17,value:1.}]}}
+    #[test]fn offsets_and_queue_override(){
+        let s=settings();validate_settings(&s,false).unwrap();let mut cursor=0;
+        let values=block_values(&s,0,&mut cursor);let c=changes(&values).unwrap();
+        unsafe{assert_eq!(c.getParameterCount(),1);let raw=c.getParameterData(0);assert!(!raw.is_null());let q=&*raw;
+            let mut offset=0;let mut value=0.;
+            assert_eq!(((*q.vtbl).getPointCount)(raw),2);
+            assert_eq!(((*q.vtbl).getPoint)(raw,0,&mut offset,&mut value),kResultOk);assert_eq!((offset,value),(0,0.25));
+            assert_eq!(((*q.vtbl).getPoint)(raw,1,&mut offset,&mut value),kResultOk);assert_eq!((offset,value),(255,0.75));}
+        assert_eq!(block_values(&s,256,&mut cursor),vec![(17,0,1.)]);assert!(block_values(&s,512,&mut cursor).is_empty());
+    }
+    #[test]fn envelope_and_validation(){
+        let state=pack_state(vec![1,2],Some(vec![3,4])).unwrap();assert_eq!(unpack_state(&state).unwrap(),(vec![1,2],Some(vec![3,4])));
+        assert_eq!(unpack_state(&STANDARD.encode([7,8])).unwrap(),(vec![7,8],None));
+        assert!(unpack_state(&STANDARD.encode(STATE_MAGIC)).is_err());
+        assert!(pack_state(vec![0;STATE_LIMIT],None).is_err());
+        let mut s=settings();s.automation.swap(0,1);assert!(validate_settings(&s,false).is_err());
+        let mut s=settings();s.automation[0].value=1.1;assert!(validate_settings(&s,false).is_err());
+        let mut s=settings();s.automation.push(s.automation.last().unwrap().clone());assert!(validate_settings(&s,false).is_err());
+    }
 }

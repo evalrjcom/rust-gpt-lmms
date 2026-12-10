@@ -148,7 +148,14 @@ jobs:
           test -n "$version"
           tag="v$version"
           if gh release view "$tag" >/dev/null 2>&1; then
-            echo "Release $tag already exists; not overwriting it."
+            # A previously published tag must resolve to the exact tested SHA;
+            # never treat an unrelated older artifact as this run's release.
+            actual=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+            if [ "$actual" != "$GITHUB_SHA" ]; then
+              echo "::error::Existing release $tag points to $actual, not $GITHUB_SHA"
+              exit 1
+            fi
+            echo "Release $tag already exists for this verified SHA."
             exit 0
           fi
           gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "Rust GPT LMMS $tag" --notes-file CHANGELOG.md --prerelease

@@ -8,7 +8,7 @@ use rust_gpt_lmms::{clap_effect::{read_pcm,write_pcm,read_json},vst3_effect::Des
     let pcm:Vec<_>=(0..777).map(|i|[10000+i*4,-8000-i*4]).collect();write_pcm(&input,&pcm).unwrap();
     let run=|id:&str,wet:&str|std::process::Command::new(app).arg("--vst3-render").arg(&path).arg(d.index.to_string()).arg(id).arg(&input).arg(&output).arg(wet).status().unwrap().success();
     assert!(run(&d.id,"0.5"));let rendered=read_pcm(&output).unwrap();
-    assert_eq!(rendered,pcm.iter().map(|v|[v[0]*3/4,v[1]*3/4]).collect::<Vec<_>>());
+    assert_eq!(rendered,pcm.iter().map(|v|[(v[0] as i32*3/4)as i16,(v[1] as i32*3/4)as i16]).collect::<Vec<_>>());
     let before=std::fs::read(&output).unwrap();assert!(!run("bad-id","1"));assert_eq!(std::fs::read(&output).unwrap(),before);
     assert!(!run(&d.id,"NaN"));assert_eq!(std::fs::read(output).unwrap(),before);
 }

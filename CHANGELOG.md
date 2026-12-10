@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.4 — integration and release verification
+- Idempotent queued capture completion avoids inadvertent microphone restart.
+- Linux virtual output smoke test verifies actual output stream, meter, clock, next-bar gate and transport controls.
+- Integration tests for persisted audio and routing, deterministic rendering, WAV/stems and MIDI song interchange.
+
+
 ## 1.0.0-rc.3 — recording and monitoring
 - Next-bar capture arming from the Song render clock, correct take placement and automatic 30-second completion.
 - Explicit opt-in headphone monitoring with bounded stereo queue, silence on underrun and fixed low gain.

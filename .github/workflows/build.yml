@@ -41,6 +41,11 @@ jobs:
       - name: Linux GUI smoke test (all nine editors)
         if: runner.os == 'Linux'
         run: timeout 30s xvfb-run -a target/release/rust-gpt-lmms --smoke-test
+      - name: Linux virtual audio output test
+        if: runner.os == 'Linux'
+        run: |
+          printf 'pcm.!default { type null }\nctl.!default { type hw card 0 }\n' > "$RUNNER_TEMP/rgm-asound.conf"
+          ALSA_CONFIG_PATH="$RUNNER_TEMP/rgm-asound.conf" timeout 30s target/release/rust-gpt-lmms --audio-smoke-test
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh

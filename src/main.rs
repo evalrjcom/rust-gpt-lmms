@@ -115,7 +115,33 @@ fn confirm_replace(p:&Project,unsaved:bool,recording:bool)->bool{
         Some(1)=>true, Some(2)=>match save_dialog(p){Ok(v)=>v,Err(e)=>{dialog::alert_default(&format!("Save failed: {e}"));false}},_=>false
     }
 }
+// Exercise the actual Rodio output path without opening a GUI or input device.
+fn audio_smoke()->Result<(),String>{
+    let mut audio=Audio::new()?;
+    let mut project=Project::demo();project.preview=0;
+    let shared=Arc::new(Mutex::new((0,ProjectSnapshot::new(project)?)));
+    let meters=Arc::new(std::array::from_fn(|_|AtomicUsize::new(0)));
+    let active=Arc::new(std::array::from_fn(|_|AtomicUsize::new(0)));
+    let gate=Arc::new(AtomicUsize::new(devices::WAIT));
+    let pos=audio.play(shared,Mode::Song,true,meters.clone(),active,gate.clone())?;
+    let deadline=std::time::Instant::now()+Duration::from_secs(8);
+    let mut seen_signal=false;
+    while std::time::Instant::now()<deadline{
+        seen_signal|=meters.iter().any(|v|v.load(Ordering::Relaxed)>0);
+        if seen_signal&&pos.load(Ordering::Relaxed)>0&&gate.load(Ordering::Acquire)==1{break;}
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if !seen_signal||pos.load(Ordering::Relaxed)==0||gate.load(Ordering::Acquire)!=1{return Err("Virtual playback did not produce meter, clock and capture-gate activity".into());}
+    let sink=audio.sink.as_ref().ok_or("No playback sink")?;
+    sink.pause();if !sink.is_paused(){return Err("Pause failed".into());}
+    sink.play();if sink.is_paused(){return Err("Resume failed".into());}
+    audio.stop();if audio.sink.is_some(){return Err("Stop failed".into());}
+    println!("Virtual output: signal, transport, capture gate, pause/resume/stop passed");Ok(())
+}
 fn main() {
+    if std::env::args().any(|a|a=="--audio-smoke-test"){
+        if let Err(e)=audio_smoke(){eprintln!("{e}");std::process::exit(1);}return;
+    }
     let application = app::App::default().with_scheme(app::Scheme::Gtk);
     app::background(23,28,37); app::foreground(228,235,244); app::background2(35,43,56);
     let (s,r) = app::channel::<Msg>();
@@ -134,7 +160,7 @@ fn main() {
     let mut audio = if smoke{None}else{Audio::new().ok()};
     let mut capture:Option<(usize,usize,bool,devices::Capture,Option<Sink>)>=None;
     let mut midi_input:Option<midir::MidiInputConnection<()>>=None;
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC3");
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC4");
     win.set_color(c(BG));
     let mut viewport=fltk::group::Scroll::new(0,0,1120,768,"");
     viewport.set_type(fltk::group::ScrollType::Both);
@@ -649,7 +675,7 @@ fn main() {
             }
             refresh(&st,&mut selected,&mut voice,&mut gain,&mut pan,&mut mute,&mut solo,&mut bpm,&mut master);
             pattern.set_value(st.p.preview as i32);page.set_value(st.page as i32);track_page.set_value(st.track_page as i32);pitch_page.set_value(st.pitch_page as i32);swing.set_value(st.p.swing as f64);metro.set_value(st.p.metronome);
-            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC3 *"}else{"Rust GPT LMMS — 1.0 RC3"});
+            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC4 *"}else{"Rust GPT LMMS — 1.0 RC4"});
             drop(st); editor.redraw();
         }
     }

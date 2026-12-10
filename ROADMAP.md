@@ -44,3 +44,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC3 recording milestone
 - Implemented next-bar capture arming, clip placement, bounded opt-in headphone monitoring and automatic capture completion. Tests simulate gate transitions and queue behavior; actual device latency, hardware clock drift and overdub quality still require physical loopback testing. Plugin hosting remains open.
+
+## RC4 integration milestone
+- RC2 Windows/Linux build, core and Linux GUI smoke gates passed; RC4 adds a virtual audio output smoke test and end-to-end project/recovery format, WAV/stem and MIDI round-trip tests. Stable release still requires physical device checks and native plugin hosting.

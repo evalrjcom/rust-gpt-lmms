@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.15 — native instrument full mix
+- Persistent instrument blocks shared by playback and latency-aligned rack export.
+- Direct MIDI and virtual keyboard note input during playback; held-note cleanup.
+- Native fixture full-mix sample comparison.
+
+
 ## 1.0.0-rc.14 — sequenced live CLAP instrument
 - Session-only native instrument target, persistent sample-offset polyphonic note stream and latency-aligned built-in fallback.
 - Channel gain/pan and bus routing preserved; explicit export rejection while live native instruments are enabled.

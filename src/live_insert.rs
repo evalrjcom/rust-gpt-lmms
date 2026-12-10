@@ -9,7 +9,7 @@ use clap_effect::{NoteEvent,MAX_NOTE_EVENTS};
 type Request=(u64,StreamBlock,[NoteEvent;MAX_NOTE_EVENTS],usize);
 const SILENCE:StreamBlock=[[0.;2];N];
 #[derive(Clone)]
-pub struct Config{pub path:std::path::PathBuf,pub index:u32,pub name:String,pub track:Option<usize>,pub instrument:bool,pub settings:Option<clap_effect::Settings>,pub bypass:Arc<AtomicBool>,pub failed:Arc<AtomicBool>}
+pub struct Config{pub path:std::path::PathBuf,pub index:u32,pub name:String,pub track:Option<usize>,pub instrument:bool,pub held:Arc<[std::sync::atomic::AtomicU8;128]>,pub settings:Option<clap_effect::Settings>,pub bypass:Arc<AtomicBool>,pub failed:Arc<AtomicBool>}
 pub struct Insert{
     tx:SyncSender<Request>,rx:Receiver<Packet>,stop:Arc<AtomicBool>,failed:Arc<AtomicBool>,bypass:Arc<AtomicBool>,
     dry:Box<[StreamBlock;BLOCKS]>,delay:Vec<[f32;2]>,delay_pos:usize,latency:usize,
@@ -142,14 +142,14 @@ impl Drop for Insert{fn drop(&mut self){self.stop.store(true,Ordering::Release);
 
 /// The entire post-fader mix frame is delayed, including routing and automation
 /// metadata. Replace just the selected channel with the worker's aligned output.
-pub struct ChannelInsert{track:usize,insert:Insert,extra:Vec<[f32;2]>,pos:usize,gains:Vec<[f32;2]>,gain_pos:usize}
+pub struct ChannelInsert{track:usize,insert:Insert,extra:Vec<[f32;2]>,pos:usize,gains:Vec<[f32;2]>,gain_pos:usize,held:Arc<[std::sync::atomic::AtomicU8;128]>}
 pub struct ChannelRack{inserts:Vec<ChannelInsert>,frames:Vec<rust_gpt_lmms::MixFrame>,pos:usize}
 impl ChannelRack{
     pub fn start(configs:&[Config])->Result<Option<Self>,String>{
         let mut inserts=Vec::new();
         for c in configs.iter().filter(|c|c.track.is_some()){
             let track=c.track.unwrap();if track>=rust_gpt_lmms::TRACKS||inserts.iter().any(|x:&ChannelInsert|x.track==track){return Err("Invalid channel insert target".into());}
-            let insert=Insert::start(c)?;let gains=if c.instrument{vec![[0.;2];insert.tail_frames()]}else{Vec::new()};inserts.push(ChannelInsert{track,insert,extra:Vec::new(),pos:0,gains,gain_pos:0});
+            let insert=Insert::start(c)?;let gains=if c.instrument{vec![[0.;2];insert.tail_frames()]}else{Vec::new()};inserts.push(ChannelInsert{track,insert,extra:Vec::new(),pos:0,gains,gain_pos:0,held:c.held.clone()});
         }
         if inserts.is_empty(){return Ok(None);}
         let max=inserts.iter().map(|i|i.insert.tail_frames()).max().unwrap();
@@ -157,12 +157,17 @@ impl ChannelRack{
         Ok(Some(Self{inserts,frames:vec![rust_gpt_lmms::MixFrame::silence();max],pos:0}))
     }
     pub fn tail_frames(&self)->usize{self.frames.len()}
-    pub fn frame(&mut self,frame:rust_gpt_lmms::MixFrame,notes:&[u8;128])->rust_gpt_lmms::MixFrame{
+    pub fn frame(&mut self,frame:rust_gpt_lmms::MixFrame,notes:&[u8;128],accept_live:bool)->rust_gpt_lmms::MixFrame{
         let mut delayed=std::mem::replace(&mut self.frames[self.pos],frame);
         self.pos=(self.pos+1)%self.frames.len();
-        for i in &mut self.inserts{let gain=if i.gains.is_empty(){[1.;2]}else{let x=std::mem::replace(&mut i.gains[i.gain_pos],frame.channel_gain[i.track]);i.gain_pos=(i.gain_pos+1)%i.gains.len();x};let mut wet=i.insert.frame_notes(frame.channels[i.track],Some(notes),gain);
+        for i in &mut self.inserts{let gain=if i.gains.is_empty(){[1.;2]}else{let x=std::mem::replace(&mut i.gains[i.gain_pos],frame.channel_gain[i.track]);i.gain_pos=(i.gain_pos+1)%i.gains.len();x};let combined=if i.insert.instrument&&accept_live{std::array::from_fn(|k|notes[k].max(i.held[k].load(Ordering::Relaxed)))}else{*notes};let mut wet=i.insert.frame_notes(frame.channels[i.track],Some(&combined),gain);
             if !i.extra.is_empty(){wet=std::mem::replace(&mut i.extra[i.pos],wet);i.pos=(i.pos+1)%i.extra.len();}
             delayed.channels[i.track]=wet;
         }delayed
     }
 }
+
+impl Config{
+    pub fn clear_notes(&self){for key in self.held.iter(){key.store(0,Ordering::Release);}}
+}
+pub fn empty_held()->Arc<[std::sync::atomic::AtomicU8;128]>{Arc::new(std::array::from_fn(|_|std::sync::atomic::AtomicU8::new(0)))}

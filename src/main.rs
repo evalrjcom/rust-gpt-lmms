@@ -49,7 +49,7 @@ impl Iterator for LiveSource {
                 Some(x)=>Some(x),
                 None=>{let n=self.drain.get_or_insert_with(||i.tail_frames());if *n==0{None}else{*n-=1;Some(rust_gpt_lmms::MixFrame::silence())}}
             };
-            frame.map(|x|{let notes=if self.drain.is_some(){[0;128]}else{self.engine.native_notes()};let delayed=i.frame(x,&notes);self.engine.finish_mix(delayed)})
+            frame.map(|x|{let notes=if self.drain.is_some(){[0;128]}else{self.engine.native_notes()};let delayed=i.frame(x,&notes,self.drain.is_none());self.engine.finish_mix(delayed)})
         }else{self.engine.next_frame()};
         let [left,right]=match frame{
             Some(x)=>x,
@@ -145,7 +145,7 @@ fn plugin_worker()->Option<Result<(),String>>{
             let path=std::path::Path::new(&args[2]);let index=args[3].to_str().and_then(|s|s.parse::<u32>().ok()).ok_or("Invalid plugin index")?;
             let params=unsafe{clap_effect::parameters(path,index)}?;let data=serde_json::to_vec(&params).map_err(|e|e.to_string())?;std::fs::write(&args[4],data).map_err(|e|e.to_string())})()),
         Some("--clap-live-fixture-test")=>Some((||{if args.len()!=3{return Err("Invalid live fixture test arguments".into());}
-            let config=live_insert::Config{path:PathBuf::from(&args[2]),index:0,name:"Test fixture".into(),track:None,instrument:false,settings:None,bypass:Arc::new(std::sync::atomic::AtomicBool::new(false)),failed:Arc::new(std::sync::atomic::AtomicBool::new(false))};
+            let config=live_insert::Config{path:PathBuf::from(&args[2]),index:0,name:"Test fixture".into(),track:None,instrument:false,held:live_insert::empty_held(),settings:None,bypass:Arc::new(std::sync::atomic::AtomicBool::new(false)),failed:Arc::new(std::sync::atomic::AtomicBool::new(false))};
             live_insert::Insert::test_fixture(&config)})()),
         Some("--clap-instrument-stream")=>Some((||{if args.len()!=4{return Err("Invalid instrument stream arguments".into());}
             let path=std::path::Path::new(&args[2]);let index=args[3].to_str().and_then(|s|s.parse::<u32>().ok()).ok_or("Invalid plugin index")?;
@@ -208,7 +208,7 @@ fn select_live_clap(selected:usize)->Result<Option<live_insert::Config>,String>{
     let index=if plugins.len()==1{plugins[0].index}else{let names=plugins.iter().take(32).map(|p|format!("{}: {}",p.index,p.name.chars().take(50).collect::<String>())).collect::<Vec<_>>().join("\n");
         let Some(v)=dialog::input_default(&format!("Choose effect index:\n{names}"),&plugins[0].index.to_string())else{return Ok(None);};v.trim().parse::<u32>().map_err(|_|"Invalid plugin index")?};
     let d=plugins.iter().find(|p|p.index==index).ok_or("Plugin not listed")?;
-    if instrument{return Ok(Some(live_insert::Config{path,index,name:d.name.clone(),track,instrument:true,settings:None,bypass:Arc::new(std::sync::atomic::AtomicBool::new(false)),failed:Arc::new(std::sync::atomic::AtomicBool::new(false))}));}
+    if instrument{return Ok(Some(live_insert::Config{path,index,name:d.name.clone(),track,instrument:true,held:live_insert::empty_held(),settings:None,bypass:Arc::new(std::sync::atomic::AtomicBool::new(false)),failed:Arc::new(std::sync::atomic::AtomicBool::new(false))}));}
     let mut settings=match dialog::choice2_default("Live master effect settings","Cancel","Use defaults","Load preset"){
         Some(1)=>clap_effect::Settings{plugin_id:d.id.clone(),values:Vec::new(),wet:1.,native_state:None},
         Some(2)=>{let Some(p)=file(false,"*.rgpreset")else{return Ok(None);};clap_effect::read_json(&p)?},
@@ -218,14 +218,13 @@ fn select_live_clap(selected:usize)->Result<Option<live_insert::Config>,String>{
     if settings.native_state.is_some()&&dialog::choice2_default("Native plugin state can execute plugin code. Load only trusted state.","Cancel","Load state","")!=Some(1){return Ok(None);}
     let Some(wet)=dialog::input_default("Master effect wet mix (0–100 percent)",&format!("{:.2}",settings.wet*100.))else{return Ok(None);};
     settings.wet=wet.trim().parse::<f64>().map_err(|_|"Invalid wet mix")?/100.;settings.validate()?;
-    Ok(Some(live_insert::Config{path,index,name:d.name.clone(),track,instrument:false,settings:Some(settings),bypass:Arc::new(std::sync::atomic::AtomicBool::new(false)),failed:Arc::new(std::sync::atomic::AtomicBool::new(false))}))
+    Ok(Some(live_insert::Config{path,index,name:d.name.clone(),track,instrument:false,held:live_insert::empty_held(),settings:Some(settings),bypass:Arc::new(std::sync::atomic::AtomicBool::new(false)),failed:Arc::new(std::sync::atomic::AtomicBool::new(false))}))
 }
 // Keep project state and generated audio temporary; install only a successful
 // worker result atomically into the user-selected destination.
 fn export_live_master(path:&std::path::Path,p:&Project,mode:Mode,configs:&[live_insert::Config])->Result<(),String>{
     use std::ffi::OsStr;use rust_gpt_lmms::clap_effect;
-    if configs.iter().any(|c|c.instrument&&!c.bypass.load(Ordering::Acquire)){return Err("Live instrument export not supported yet: render pattern to audio or bypass instrument".into());}
-    let rack:Vec<_>=configs.iter().filter(|c|!c.bypass.load(Ordering::Acquire)).map(|c|clap_effect::RackSpec{path:c.path.clone(),index:c.index,track:c.track,settings:c.settings.clone()}).collect();
+    let rack:Vec<_>=configs.iter().filter(|c|!c.bypass.load(Ordering::Acquire)).map(|c|clap_effect::RackSpec{path:c.path.clone(),index:c.index,track:c.track,instrument:c.instrument,settings:c.settings.clone()}).collect();
     if rack.is_empty(){return export_wav(path,p,mode);}
     clap_effect::validate_rack(&rack)?;
     let tmp=tempfile::tempdir().map_err(|e|e.to_string())?;let project=tmp.path().join("project.rgm");let output=tmp.path().join("master.wav");let settings=tmp.path().join("rack.json");
@@ -236,6 +235,16 @@ fn export_live_master(path:&std::path::Path,p:&Project,mode:Mode,configs:&[live_
     let mut file=tempfile::NamedTempFile::new_in(dir).map_err(|e|e.to_string())?;
     std::io::copy(&mut std::fs::File::open(&output).map_err(|e|e.to_string())?,file.as_file_mut()).map_err(|e|e.to_string())?;
     file.as_file().sync_all().map_err(|e|e.to_string())?;file.persist(path).map_err(|e|e.to_string())?;Ok(())
+}
+fn route_native_note(configs:&[live_insert::Config],track:usize,key:u8,velocity:u8,playing:bool)->bool{
+    if key>=128{return false;}
+    // Release on every native instrument, even if the selected track changed
+    // between note-on and note-off. Presses route only to the selected target.
+    if velocity==0{for c in configs.iter().filter(|c|c.instrument){c.held[key as usize].store(0,Ordering::Release);}}
+    if !playing{return false;}
+    if let Some(c)=configs.iter().find(|c|c.instrument&&c.track==Some(track)&&!c.bypass.load(Ordering::Acquire)&&!c.failed.load(Ordering::Acquire)){
+        c.held[key as usize].store(velocity.min(127),Ordering::Release);true
+    }else{false}
 }
 fn choose_insert(configs:&[live_insert::Config],selected:usize)->Option<usize>{
     let target=match dialog::choice2_default(&format!("Choose insert target: master or track {}?",selected+1),"Cancel","Master","Selected track"){Some(1)=>None,Some(2)=>Some(selected),_=>return None};
@@ -391,7 +400,7 @@ fn desktop_main(){
     let mut audio = if smoke{None}else{Audio::new().ok()};
     let mut capture:Option<(usize,usize,bool,devices::Capture,Option<Sink>)>=None;
     let mut midi_input:Option<midir::MidiInputConnection<()>>=None;
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC14");
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC15");
     win.set_color(c(BG));
     let mut viewport=fltk::group::Scroll::new(0,0,1120,768,"");
     viewport.set_type(fltk::group::ScrollType::Both);
@@ -805,13 +814,13 @@ fn desktop_main(){
                     let kind=status_byte&0xf0;
                     if kind==0x90||kind==0x80 {
                         let v=if kind==0x80{0}else{d2};
-                        if audio.is_none(){audio=Audio::new().ok();}
-                        if let Some(a)=audio.as_mut(){let _=a.audition(&st.p.tracks[t],d1,v);}
+                        let playing=audio.as_ref().and_then(|a|a.sink.as_ref()).is_some_and(|s|!s.empty()&&!s.is_paused());
+                        if !route_native_note(&st.live_clap,t,d1,v,playing){if audio.is_none(){audio=Audio::new().ok();}if let Some(a)=audio.as_mut(){let _=a.audition(&st.p.tracks[t],d1,v);}}
                         if st.midi_record&&v>0&&d1>=LOW_NOTE&&d1<LOW_NOTE+PITCHES as u8&&!st.p.tracks[t].voice.drum(){let row=(d1-LOW_NOTE)as usize;let step=st.playhead.load(Ordering::Relaxed).saturating_sub(1)%STEPS;let mut p=st.p.tracks[t].pattern(slot);p.notes[row][step]=true;p.velocities[row][step]=v;p.lengths[row][step]=nl.min((STEPS-step)as u8);st.p.tracks[t].set_pattern(slot,p);dirty=true;}
                     }else if kind==0xe0{if let Some(a)=audio.as_mut(){let value=((d2 as u16)<<7)|d1 as u16;a.bend=2.0_f32.powf((value as f32-8192.)/8192.*2./12.);for sink in a.notes.values(){sink.set_speed(a.bend);}}}
                     else if kind==0xb0&&d1==1{if let Some(a)=audio.as_mut(){a.modulation=d2 as f32/127.;for sink in a.notes.values(){sink.set_volume(1.-a.modulation*0.25);}}}
                 }
-                Msg::Audition(k,v)=>{if audio.is_none(){audio=Audio::new().ok();}if let Some(a)=audio.as_mut(){if let Err(e)=a.audition(&st.p.tracks[t],k,v){status.set_label(&e);}}}
+                Msg::Audition(k,v)=>{let playing=audio.as_ref().and_then(|a|a.sink.as_ref()).is_some_and(|s|!s.empty()&&!s.is_paused());if !route_native_note(&st.live_clap,t,k,v,playing){if audio.is_none(){audio=Audio::new().ok();}if let Some(a)=audio.as_mut(){if let Err(e)=a.audition(&st.p.tracks[t],k,v){status.set_label(&e);}}}}
                 Msg::MonitorToggle=>{
                     if st.recording{status.set_label("Stop recording before changing monitoring");}
                     else if st.monitor_enabled{st.monitor_enabled=false;}
@@ -863,7 +872,7 @@ fn desktop_main(){
                 Msg::LiveClapSelect=>{if st.recording{status.set_label("Finish recording first");}else{match select_live_clap(st.selected){Ok(Some(c))=>{if c.instrument&&st.live_clap.iter().any(|x|x.instrument&&x.track!=c.track){status.set_label("One live native instrument supported; remove existing instrument first");continue;}if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);if let Some(pos)=st.live_clap.iter().position(|x|x.track==c.track){st.live_clap[pos]=c;status.set_label("Insert replaced; press Play");}
                         else if st.live_clap.len()<rust_gpt_lmms::clap_effect::MAX_INSERTS{st.live_clap.push(c);status.set_label("Insert added; press Play");}
                         else{status.set_label("Four inserts maximum; remove one first");}},Ok(None)=>{},Err(e)=>status.set_label(&e)}}}
-                Msg::LiveClapBypass=>if let Some(i)=choose_insert(&st.live_clap,st.selected){let c=&st.live_clap[i];let v=!c.bypass.load(Ordering::Relaxed);c.bypass.store(v,Ordering::Release);status.set_label(if v{"CLAP insert bypassed"}else{"CLAP insert enabled"});},
+                Msg::LiveClapBypass=>if let Some(i)=choose_insert(&st.live_clap,st.selected){let c=&st.live_clap[i];let v=!c.bypass.load(Ordering::Relaxed);c.bypass.store(v,Ordering::Release);if v{c.clear_notes();}status.set_label(if v{"CLAP insert bypassed"}else{"CLAP insert enabled"});},
                 Msg::LiveClapRemove=>{if st.recording{status.set_label("Finish recording first");}else if let Some(i)=choose_insert(&st.live_clap,st.selected){st.live_clap.remove(i);if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);status.set_label("CLAP insert removed");}}
                 Msg::ClapInstrument=>{
                     if st.recording{status.set_label("Finish recording first");}
@@ -891,7 +900,7 @@ fn desktop_main(){
                         // A previous worker may still be reaping after Stop.
                         // Use a new failure flag per playback so old workers cannot
                         // change the current insert's status.
-                        for c in &mut st.live_clap{c.failed=Arc::new(std::sync::atomic::AtomicBool::new(false));}
+                        for c in &mut st.live_clap{c.clear_notes();c.failed=Arc::new(std::sync::atomic::AtomicBool::new(false));}
                         match a.play(shared.clone(),current_mode,looping.value(),st.meters.clone(),st.active.clone(),st.record_gate.clone(),&st.live_clap) {
                             Ok(position)=>{st.playhead=position;status.set_label(&format!("Playing {current_mode:?} • Live editing enabled"));}
                             Err(e)=>status.set_label(&format!("Playback failed: {e}")),
@@ -899,9 +908,9 @@ fn desktop_main(){
                     } else {status.set_label("No output device; WAV export is available.");}
                 }
                 Msg::Pause => if let Some(sink)=audio.as_ref().and_then(|a|a.sink.as_ref()) {
-                    if sink.is_paused(){sink.play();status.set_label("Playing");}else{sink.pause();status.set_label("Paused");}
+                    if sink.is_paused(){sink.play();status.set_label("Playing");}else{for c in &st.live_clap{c.clear_notes();}sink.pause();status.set_label("Paused");}
                 },
-                Msg::Stop => { if capture.is_some(){s.send(Msg::CaptureFinish);} if let Some(a)=audio.as_mut(){a.stop();} st.playhead.store(0,Ordering::Relaxed); status.set_label("Stopped"); }
+                Msg::Stop => { for c in &st.live_clap{c.clear_notes();} if capture.is_some(){s.send(Msg::CaptureFinish);} if let Some(a)=audio.as_mut(){a.stop();} st.playhead.store(0,Ordering::Relaxed); status.set_label("Stopped"); }
                 Msg::Select(i)=>{st.selected=i;st.sf_page=0;},
                 Msg::Bpm(v)=>{st.p.bpm=v;dirty=true;}
                 Msg::Master(v)=>{st.p.master=v;dirty=true;}
@@ -942,7 +951,7 @@ fn desktop_main(){
             }
             refresh(&st,&mut selected,&mut voice,&mut gain,&mut pan,&mut mute,&mut solo,&mut bpm,&mut master);
             pattern.set_value(st.p.preview as i32);page.set_value(st.page as i32);track_page.set_value(st.track_page as i32);pitch_page.set_value(st.pitch_page as i32);swing.set_value(st.p.swing as f64);metro.set_value(st.p.metronome);
-            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC14 *"}else{"Rust GPT LMMS — 1.0 RC14"});
+            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC15 *"}else{"Rust GPT LMMS — 1.0 RC15"});
             drop(st); editor.redraw();
         }
     }

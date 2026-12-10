@@ -490,12 +490,12 @@ pub unsafe fn export_channel(path:&Path,index:u32,project:&super::Project,mode:s
 /// Explicitly selected session rack; only passed to a trusted export worker,
 /// never deserialized from an ordinary project file.
 #[derive(Clone,Debug,Serialize,Deserialize)]
-pub struct RackSpec{pub path:std::path::PathBuf,pub index:u32,pub track:Option<usize>,pub settings:Option<Settings>}
+pub struct RackSpec{pub path:std::path::PathBuf,pub index:u32,pub track:Option<usize>,#[serde(default)]pub instrument:bool,pub settings:Option<Settings>}
 pub const MAX_INSERTS:usize=4;
 pub fn validate_rack(rack:&[RackSpec])->Result<(),String>{
     if rack.len()>MAX_INSERTS{return Err("Maximum four native inserts".into());}
     let mut seen=std::collections::HashSet::new();
-    for x in rack{if x.track.is_some_and(|i|i>=super::TRACKS)||!seen.insert(x.track){return Err("Invalid or duplicate insert target".into());}if let Some(s)=&x.settings{s.validate()?;}}
+    for x in rack{if (x.instrument&&(x.track.is_none()||x.settings.is_some()))||x.track.is_some_and(|i|i>=super::TRACKS)||!seen.insert(x.track){return Err("Invalid or duplicate insert target".into());}if let Some(s)=&x.settings{s.validate()?;}}
     Ok(())
 }
 // Aligned float stream used for each offline pass. Memory scales with latency,
@@ -538,9 +538,10 @@ pub unsafe fn export_rack(project:&super::Project,mode:super::Mode,rack:&[RackSp
         let track=spec.track.unwrap();let mut engine=super::LiveSequencer::new(p.clone(),mode,false)?;
         let mut file=tempfile::tempfile().map_err(|e|e.to_string())?;
         {let mut writer=std::io::BufWriter::new(&mut file);
-            aligned_stream(spec,||Ok(engine.next_mix_frame().map(|x|x.channels[track])),|x|{
-                for v in x{writer.write_all(&v.to_le_bytes()).map_err(|e|e.to_string())?;}Ok(())
-            })?;writer.flush().map_err(|e|e.to_string())?;}
+            let mut write=|x:[f32;2]|->Result<(),String>{for v in x{writer.write_all(&v.to_le_bytes()).map_err(|e|e.to_string())?;}Ok(())};
+            if spec.instrument{instrument_aligned(spec,&mut engine,track,&mut write)?;}
+            else{aligned_stream(spec,||Ok(engine.next_mix_frame().map(|x|x.channels[track])),&mut write)?;}
+            writer.flush().map_err(|e|e.to_string())?;}
         file.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;
         channels.push((track,std::io::BufReader::new(file)));
     }
@@ -595,6 +596,13 @@ pub fn read_note_block(r:&mut impl std::io::Read,events:&mut Vec<clap_event_note
 /// # Safety
 /// Trusted native worker only; persistent stereo instrument, default state.
 pub unsafe fn stream_instrument(path:&Path,index:u32,reader:&mut impl std::io::Read,writer:&mut impl std::io::Write)->Result<(),String>{
+    instrument_blocks(path,index,|delay,previous,events|{
+        if let Some(block)=previous{write_block(writer,block).map_err(|e|e.to_string())?;}
+        else{writer.write_all(b"RGM1").and_then(|_|writer.write_all(&(delay as u32).to_le_bytes())).and_then(|_|writer.flush()).map_err(|e|e.to_string())?;}
+        read_note_block(reader,events)
+    })
+}
+unsafe fn instrument_blocks(path:&Path,index:u32,mut next:impl FnMut(usize,Option<&StreamBlock>,&mut Vec<clap_event_note>)->Result<bool,String>)->Result<(),String>{
     let entry=Entry::open(path)?;let factory=entry.factory()?;
     let d=list(factory)?.into_iter().find(|d|d.index==index).ok_or("Plugin index unavailable")?;
     let mut requests=Requests{restart:AtomicBool::new(false),callback:AtomicBool::new(false)};
@@ -605,10 +613,10 @@ pub unsafe fn stream_instrument(path:&Path,index:u32,reader:&mut impl std::io::R
     let delay=latency(p)?;
     if !raw.start_processing.ok_or("Missing start")?(p){return Err("Instrument start failed".into());}instance.started=true;
     let run=raw.process.ok_or("Missing process")?;
-    writer.write_all(b"RGM1").and_then(|_|writer.write_all(&(delay as u32).to_le_bytes())).and_then(|_|writer.flush()).map_err(|e|e.to_string())?;
     let mut events=Vec::with_capacity(MAX_NOTE_EVENTS);let mut time=0i64;let mut buffer=[[0.;BLOCK];2];
     let out_events=clap_output_events{ctx:ptr::null_mut(),try_push:Some(event_push)};
-    while read_note_block(reader,&mut events)?{
+    let mut pending=next(delay,None,&mut events)?;
+    while pending{
         if requests.restart.load(Ordering::Acquire){return Err("Instrument requested restart".into());}
         if requests.callback.swap(false,Ordering::AcqRel){if let Some(f)=raw.on_main_thread{f(p);}}
         let input_events=clap_input_events{ctx:(&mut events as *mut Vec<clap_event_note>).cast(),size:Some(note_count),get:Some(note_get)};
@@ -619,7 +627,40 @@ pub unsafe fn stream_instrument(path:&Path,index:u32,reader:&mut impl std::io::R
         if run(p,&q)==CLAP_PROCESS_ERROR||requests.restart.load(Ordering::Acquire)||latency(p)?!=delay{return Err("Instrument reconfiguration or processing failed".into());}
         let mut block=[[0.;2];BLOCK];
         for ch in 0..2{for i in 0..BLOCK{let v=buffer[ch][if out.constant_mask&(1u64<<ch)!=0{0}else{i}];if !v.is_finite(){return Err("Invalid instrument audio".into());}block[i][ch]=v.clamp(-1.,1.);}}
-        write_block(writer,&block).map_err(|e|e.to_string())?;time=time.saturating_add(BLOCK as i64);
+        time=time.saturating_add(BLOCK as i64);events.clear();pending=next(delay,Some(&block),&mut events)?;
     }
     drop(instance);Ok(())
+}
+
+// Render a native instrument over the complete deterministic song timeline,
+// retaining exact duration and post-fader gains, then feed the same bus mixer.
+unsafe fn instrument_aligned(spec:&RackSpec,engine:&mut super::LiveSequencer,track:usize,mut sink:impl FnMut([f32;2])->Result<(),String>)->Result<(),String>{
+    engine.set_native_track(Some(track))?;
+    let mut gains=std::collections::VecDeque::<[f32;2]>::with_capacity(MAX_LATENCY+BLOCK*2);
+    let mut previous_keys=[0u8;128];let(mut ended,mut actual,mut submitted,mut processed,mut written)=(false,0usize,0usize,0usize,0usize);
+    instrument_blocks(&spec.path,spec.index,|delay,previous,events|{
+        if let Some(block)=previous{for &frame in block{
+            if processed>=delay&&processed-delay<actual{
+                let gain=gains.pop_front().ok_or("Instrument gain alignment underflow")?;
+                sink([frame[0]*gain[0],frame[1]*gain[1]])?;written+=1;
+            }processed+=1;
+        }}
+        if ended&&submitted>=actual+delay{return Ok(false);}
+        let mut real=0;
+        for i in 0..BLOCK{
+            let notes=if !ended{match engine.next_mix_frame(){
+                Some(f)=>{gains.push_back(f.channel_gain[track]);actual+=1;real+=1;engine.native_notes()},
+                None=>{ended=true;[0;128]}
+            }}else{[0;128]};
+            for(key,&v)in notes.iter().enumerate(){let old=previous_keys[key];if v!=old{
+                for velocity in [if old!=0{Some(0)}else{None},if v!=0{Some(v)}else{None}].into_iter().flatten(){
+                    if events.len()==MAX_NOTE_EVENTS{return Err("Native instrument event budget exceeded".into());}
+                    events.push(clap_event_note{header:clap_event_header{size:std::mem::size_of::<clap_event_note>()as u32,time:i as u32,space_id:CLAP_CORE_EVENT_SPACE_ID,type_:if velocity==0{CLAP_EVENT_NOTE_OFF}else{CLAP_EVENT_NOTE_ON},flags:0},note_id:key as i32,port_index:0,channel:0,key:key as i16,velocity:velocity as f64/127.});
+                }previous_keys[key]=v;
+            }}
+        }
+        if ended&&real==0&&submitted>=actual+delay{return Ok(false);}
+        submitted+=BLOCK;Ok(true)
+    })?;
+    if written!=actual||!gains.is_empty(){return Err("Instrument render duration mismatch".into());}Ok(())
 }

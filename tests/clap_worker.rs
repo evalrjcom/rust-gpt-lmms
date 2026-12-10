@@ -103,7 +103,7 @@ fn fixture_worker_lifecycle_and_audio(){
     let tmp=tempfile::tempdir().unwrap();let project=tmp.path().join("song.rgm");let output=tmp.path().join("rack.wav");let request=tmp.path().join("rack.json");
     let mut p=Project::demo();p.bpm=240;p.metronome=false;p.tracks[0].fx.bus=1;p.save(&project).unwrap();
     let settings=Settings{plugin_id:"org.rgm.fixture.gain".into(),values:vec![(17,0.25)],wet:0.5,native_state:None};
-    let rack:Vec<_>=[Some(0),Some(1),None].into_iter().map(|track|RackSpec{path:path.clone(),index:0,track,settings:Some(settings.clone())}).collect();
+    let rack:Vec<_>=[Some(0),Some(1),None].into_iter().map(|track|RackSpec{path:path.clone(),index:0,track,instrument:false,settings:Some(settings.clone())}).collect();
     std::fs::write(&request,serde_json::to_vec(&rack).unwrap()).unwrap();
     let app=env!("CARGO_BIN_EXE_rust-gpt-lmms");
     assert!(std::process::Command::new(app).arg("--clap-rack-export").arg(&project).arg("pattern").arg(&request).arg(&output).status().unwrap().success());
@@ -127,4 +127,22 @@ fn fixture_worker_lifecycle_and_audio(){
     write_note_block(&mut input,&[NoteEvent{time:3,key:60,velocity:0},NoteEvent{time:8,key:64,velocity:0}]).unwrap();
     let b=read_block(&mut output).unwrap().unwrap();assert_eq!(b[0],[0.5;2]);assert_eq!(b[3],[-0.25;2]);assert_eq!(b[8..],[[0.;2];STREAM_BLOCK-8]);
     drop(input);assert!(child.wait().unwrap().success());
+}
+
+#[test]fn native_instrument_full_mix_export(){
+    use rust_gpt_lmms::{Project,Mode,LiveSequencer,clap_effect::RackSpec};
+    let Some(path)=std::env::var_os("RGM_CLAP_FIXTURE")else{return;};let path=std::fs::canonicalize(path).unwrap();
+    let tmp=tempfile::tempdir().unwrap();let project=tmp.path().join("song.rgm");let output=tmp.path().join("rack.wav");let request=tmp.path().join("rack.json");
+    let mut p=Project::demo();p.bpm=240;p.metronome=false;p.tracks[0].fx.bus=1;p.save(&project).unwrap();
+    let rack=[RackSpec{path,index:1,track:Some(0),instrument:true,settings:None}];
+    std::fs::write(&request,serde_json::to_vec(&rack).unwrap()).unwrap();
+    assert!(std::process::Command::new(env!("CARGO_BIN_EXE_rust-gpt-lmms")).arg("--clap-rack-export").arg(&project).arg("pattern").arg(&request).arg(&output).status().unwrap().success());
+    let actual=hound::WavReader::open(&output).unwrap().samples::<i16>().collect::<Result<Vec<_>,_>>().unwrap();
+    let mut engine=LiveSequencer::new(p,Mode::Pattern,false).unwrap();engine.set_native_track(Some(0)).unwrap();let mut expected=Vec::new();let mut n=0;
+    while let Some(mut frame)=engine.next_mix_frame(){
+        let amp=engine.native_notes().iter().map(|v|*v as f32/127.*0.25).sum::<f32>().min(0.9);
+        let sample=if n%2==0{amp}else{-amp};n+=1;frame.channels[0]=frame.channel_gain[0].map(|g|g*sample);
+        expected.extend(engine.finish_mix(frame).map(|v|(v.clamp(-1.,1.)*i16::MAX as f32).round()as i16));
+    }
+    assert_eq!(actual.len(),expected.len());assert!(actual.iter().zip(expected).all(|(a,b)|(*a as i32-b as i32).abs()<=1));
 }

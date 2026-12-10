@@ -77,3 +77,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC14 live instrument milestone
 - RC12 and RC13 passed all CI and release jobs. RC14 adds one real-time sequenced native CLAP instrument, bounded note event protocol, channel pan/gain and aligned built-in fallback. Direct MIDI audition, native instrument export, plugin editor, VST3 and physical devices remain pending. Do not mark stable yet.
+
+## RC15 native instrument export and input
+- Shared persistent instrument DSP for streaming and full mix export, native note/gain alignment, direct MIDI and virtual keyboard note input while playing. Fixture verifies exported instrument audio against sequencer reference. Native GUI, VST3, stopped audition, per-note expression, native instrument presets, plugin-inclusive stems and hardware remain open.

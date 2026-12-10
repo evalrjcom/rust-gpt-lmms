@@ -266,7 +266,7 @@ fn select_live_clap(selected:usize)->Result<Option<live_insert::Config>,String>{
     let instrument=if track.is_some(){match dialog::choice2_default("Channel native processor type","Cancel","Effect","Instrument"){Some(1)=>false,Some(2)=>true,_=>return Ok(None)}}else{false};
     let vst3=match dialog::choice2_default("Native plugin format","Cancel","CLAP","VST3"){Some(1)=>false,Some(2)=>true,_=>return Ok(None)};
     let Some(path)=(if vst3{pick_vst3()}else{file(false,"*.clap")})else{return Ok(None);};let path=path.canonicalize().map_err(|e|e.to_string())?;
-    if dialog::choice2_default("Select a trusted native stereo plugin. Native code runs with your privileges; worker is not a security sandbox.","Cancel","Trust and scan","")!=Some(1){return Ok(None);}
+    if dialog::choice2_default("Select a trusted native plugin (stereo effects; mono/stereo instruments). Native code runs with your privileges; worker is not a security sandbox.","Cancel","Trust and scan","")!=Some(1){return Ok(None);}
     let plugins:Vec<Descriptor>=if vst3{scan_vst3_descriptors(&path)?}else{
         let tmp=tempfile::tempdir().map_err(|e|e.to_string())?;let list=tmp.path().join("plugins.json");
         run_worker(&[OsStr::new("--clap-scan"),path.as_os_str(),list.as_os_str()])?;clap_effect::read_json(&list)?
@@ -697,7 +697,7 @@ fn desktop_main(){
     let mut capture:Option<(usize,usize,bool,devices::Capture,Option<Sink>)>=None;
     let mut export:Option<export_job::Job>=None;
     let mut midi_input:Option<midir::MidiInputConnection<()>>=None;
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC26");
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC27");
     win.set_color(c(BG));
     let mut viewport=fltk::group::Scroll::new(0,0,1120,768,"");
     viewport.set_type(fltk::group::ScrollType::Both);
@@ -1425,7 +1425,7 @@ fn desktop_main(){
             }
             refresh(&st,&mut selected,&mut voice,&mut gain,&mut pan,&mut mute,&mut solo,&mut bpm,&mut master);
             pattern.set_value(st.p.preview as i32);page.set_value(st.page as i32);track_page.set_value(st.track_page as i32);pitch_page.set_value(st.pitch_page as i32);swing.set_value(st.p.swing as f64);metro.set_value(st.p.metronome);
-            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC26 *"}else{"Rust GPT LMMS — 1.0 RC26"});
+            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC27 *"}else{"Rust GPT LMMS — 1.0 RC27"});
             drop(st); editor.redraw();
         }
     }

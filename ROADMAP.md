@@ -119,3 +119,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC26 independent plugin qualification candidate
 - RC25 published after successful locked Windows/Linux builds. Replace fixture-only compatibility claims with an independent, named DISTRHO effect gate and per-class instrument diagnostics in Linux CI; preserve exact binary/commit/package evidence. At least one actual stereo effect per format must render and stream successfully. Real third-party native editors, Windows external plugin checks and physical hardware are still manual stable release gates; stop version churn if no software failures remain and obtain actual evidence.
+
+## RC27 consolidated compatibility corrections
+- RC26 publication verified: 3 Band EQ and MVerb passed both formats, Nekobi failed stereo-only instrument layout. Add mono instrument routing, CLAP MIDI dialect conversion, identity collision guard and require independent instruments in both formats. Physical hardware and native GUI evidence still required.

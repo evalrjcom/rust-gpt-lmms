@@ -4,10 +4,10 @@
 //! This is not a sandbox, a real-time insert host, or a general CLAP instrument host.
 use clap_sys::{
     audio_buffer::clap_audio_buffer, entry::clap_plugin_entry,
-    events::{clap_event_header,clap_input_events,clap_output_events,clap_event_param_value,clap_event_note,CLAP_CORE_EVENT_SPACE_ID,CLAP_EVENT_PARAM_VALUE,CLAP_EVENT_NOTE_ON,CLAP_EVENT_NOTE_OFF},
+    events::{clap_event_header,clap_input_events,clap_output_events,clap_event_param_value,clap_event_note,clap_event_midi,CLAP_EVENT_MIDI,CLAP_CORE_EVENT_SPACE_ID,CLAP_EVENT_PARAM_VALUE,CLAP_EVENT_NOTE_ON,CLAP_EVENT_NOTE_OFF},
     ext::params::{clap_plugin_params,clap_param_info,CLAP_PARAM_IS_READONLY,CLAP_PARAM_IS_STEPPED,CLAP_PARAM_IS_HIDDEN},
     ext::audio_ports::{clap_audio_port_info,clap_plugin_audio_ports},
-    ext::{state::clap_plugin_state,latency::clap_plugin_latency,note_ports::{clap_plugin_note_ports,clap_note_port_info,CLAP_NOTE_DIALECT_CLAP}},
+    ext::{state::clap_plugin_state,latency::clap_plugin_latency,note_ports::{clap_plugin_note_ports,clap_note_port_info,CLAP_NOTE_DIALECT_CLAP,CLAP_NOTE_DIALECT_MIDI}},
     stream::{clap_istream,clap_ostream},
     factory::plugin_factory::clap_plugin_factory, host::clap_host,
     plugin::clap_plugin, process::{clap_process,CLAP_PROCESS_ERROR},
@@ -329,17 +329,26 @@ impl InstrumentRequest{
 }
 unsafe extern "C" fn note_count(list:*const clap_input_events)->u32{((*list).ctx as *const Vec<clap_event_note>).as_ref().map_or(0,|x|x.len()as u32)}
 unsafe extern "C" fn note_get(list:*const clap_input_events,i:u32)->*const clap_event_header{((*list).ctx as *const Vec<clap_event_note>).as_ref().and_then(|v|v.get(i as usize)).map_or(ptr::null(),|x|&x.header)}
-unsafe fn validate_instrument(p:*const clap_plugin)->Result<(),String>{
+unsafe fn validate_instrument(p:*const clap_plugin)->Result<(u32,bool),String>{
     let ext=(*p).get_extension.ok_or("Missing plugin extension API")?;
     let audio=(ext(p,b"clap.audio-ports\0".as_ptr().cast())as *const clap_plugin_audio_ports).as_ref().ok_or("Missing audio ports")?;
     let count=audio.count.ok_or("Missing port count")?;
-    if count(p,true)!=0||count(p,false)!=1{return Err("Instrument must have no audio inputs and one stereo output".into());}
+    if count(p,true)!=0||count(p,false)!=1{return Err("Instrument must have no audio inputs and one mono or stereo output".into());}
     let mut info:clap_audio_port_info=std::mem::zeroed();
-    if !audio.get.ok_or("Missing port info")?(p,0,false,&mut info)||info.channel_count!=2{return Err("Instrument output must be stereo".into());}
+    if !audio.get.ok_or("Missing port info")?(p,0,false,&mut info)||!(1..=2).contains(&info.channel_count){return Err("Instrument output must be mono or stereo".into());}
     let notes=(ext(p,b"clap.note-ports\0".as_ptr().cast())as *const clap_plugin_note_ports).as_ref().ok_or("Missing note ports")?;
     if notes.count.ok_or("Missing note count")?(p,true)==0{return Err("No instrument note input".into());}
     let mut note:clap_note_port_info=std::mem::zeroed();
-    if !notes.get.ok_or("Missing note port info")?(p,0,true,&mut note)||note.supported_dialects&CLAP_NOTE_DIALECT_CLAP==0{return Err("First note port must accept CLAP note events".into());}Ok(())
+    if !notes.get.ok_or("Missing note port info")?(p,0,true,&mut note)||note.supported_dialects&(CLAP_NOTE_DIALECT_CLAP|CLAP_NOTE_DIALECT_MIDI)==0{return Err("First note port must accept CLAP or MIDI 1.0 note events".into());}
+    let midi=note.supported_dialects&CLAP_NOTE_DIALECT_MIDI!=0&&(note.preferred_dialect==CLAP_NOTE_DIALECT_MIDI||note.supported_dialects&CLAP_NOTE_DIALECT_CLAP==0);Ok((info.channel_count,midi))
+}
+// Convert the existing bounded note stream to the plugin's declared dialect.
+// Preserve sample offsets, note-off ordering and MIDI velocity.
+fn midi_notes(notes:&[clap_event_note],out:&mut Vec<clap_event_midi>){
+    out.clear();out.extend(notes.iter().map(|n|clap_event_midi{
+        header:clap_event_header{size:std::mem::size_of::<clap_event_midi>()as u32,time:n.header.time,space_id:CLAP_CORE_EVENT_SPACE_ID,type_:CLAP_EVENT_MIDI,flags:0},
+        port_index:0,data:[if n.header.type_==CLAP_EVENT_NOTE_OFF{0x80}else{0x90},n.key as u8,(n.velocity*127.).round().clamp(0.,127.)as u8]
+    }));
 }
 /// # Safety
 /// Native code must be explicitly trusted. Run only in a worker process.
@@ -351,13 +360,13 @@ pub unsafe fn render_instrument(path:&Path,index:u32,request:&InstrumentRequest)
     let descriptor=list(factory)?.into_iter().find(|d|d.index==index).ok_or("Plugin index unavailable")?;
     let mut requests=Requests{restart:AtomicBool::new(false),callback:AtomicBool::new(false)};
     let host=host_for(&mut requests);let mut instance=instance_for(factory,&host,&descriptor.id)?;
-    let p=instance.raw;let raw=&*p;validate_instrument(p)?;
+    let p=instance.raw;let raw=&*p;let (channels,use_midi)=validate_instrument(p)?;
     if raw.deactivate.is_none()||raw.stop_processing.is_none(){return Err("Incomplete instrument lifecycle".into());}
     if !raw.activate.ok_or("Missing activation")?(p,super::RATE as f64,1,BLOCK as u32){return Err("Instrument activation failed".into());}instance.active=true;
     let delay=latency(p)?;
     if !raw.start_processing.ok_or("Missing start callback")?(p){return Err("Instrument start failed".into());}instance.started=true;
     let run=raw.process.ok_or("Missing process callback")?;
-    let mut output=Vec::with_capacity(frames);let mut next=0;let mut events=Vec::<clap_event_note>::with_capacity(schedule.len());
+    let mut output=Vec::with_capacity(frames);let mut next=0;let mut events=Vec::<clap_event_note>::with_capacity(schedule.len());let mut midi=Vec::with_capacity(schedule.len());let mut headers=Vec::<*const clap_event_header>::with_capacity(schedule.len());
     let mut buffer=[[0.0f32;BLOCK];2];
     let out_events=clap_output_events{ctx:ptr::null_mut(),try_push:Some(event_push)};
     for start in (0..frames+delay).step_by(BLOCK){
@@ -365,13 +374,14 @@ pub unsafe fn render_instrument(path:&Path,index:u32,request:&InstrumentRequest)
         if requests.callback.swap(false,Ordering::AcqRel){if let Some(f)=raw.on_main_thread{f(p);}}
         let count=(frames+delay-start).min(BLOCK);events.clear();
         while next<schedule.len()&&schedule[next].0<start+count{let (at,mut event)=schedule[next];event.header.time=(at-start)as u32;events.push(event);next+=1;}
-        let input_events=clap_input_events{ctx:(&mut events as *mut Vec<clap_event_note>).cast(),size:Some(note_count),get:Some(note_get)};
+        headers.clear();if use_midi{midi_notes(&events,&mut midi);headers.extend(midi.iter().map(|e|&e.header as *const _));}else{headers.extend(events.iter().map(|e|&e.header as *const _));}
+        let input_events=clap_input_events{ctx:(&mut headers as *mut Vec<*const clap_event_header>).cast(),size:Some(mixed_count),get:Some(mixed_get)};
         for ch in &mut buffer{ch.fill(0.);}
         let mut pointers=[buffer[0].as_mut_ptr(),buffer[1].as_mut_ptr()];
-        let mut out=clap_audio_buffer{data32:pointers.as_mut_ptr(),data64:ptr::null_mut(),channel_count:2,latency:0,constant_mask:0};
+        let mut out=clap_audio_buffer{data32:pointers.as_mut_ptr(),data64:ptr::null_mut(),channel_count:channels,latency:0,constant_mask:0};
         let block=clap_process{steady_time:start as i64,frames_count:count as u32,transport:ptr::null(),audio_inputs:ptr::null(),audio_outputs:&mut out,audio_inputs_count:0,audio_outputs_count:1,in_events:&input_events,out_events:&out_events};
         if run(p,&block)==CLAP_PROCESS_ERROR{return Err("Instrument processing failed".into());}
-        for j in 0..count{if start+j<delay{continue;}let mut frame=[0i16;2];for ch in 0..2{let k=if out.constant_mask&(1u64<<ch)!=0{0}else{j};let v=buffer[ch][k];if !v.is_finite(){return Err("Instrument emitted non-finite output".into());}frame[ch]=(v.clamp(-1.,32767./32768.)*32768.).round()as i16;}output.push(frame);}
+        for j in 0..count{if start+j<delay{continue;}let mut frame=[0i16;2];for ch in 0..2{let source=ch.min(channels as usize-1);let k=if out.constant_mask&(1u64<<source)!=0{0}else{j};let v=buffer[source][k];if !v.is_finite(){return Err("Instrument emitted non-finite output".into());}frame[ch]=(v.clamp(-1.,32767./32768.)*32768.).round()as i16;}output.push(frame);}
     }
     if requests.restart.load(Ordering::Acquire)||latency(p)?!=delay{return Err("Instrument requested reconfiguration".into());}
     drop(instance);Ok(output)
@@ -563,7 +573,11 @@ pub fn validate_saved_rack(rack:&[SavedInsert])->Result<(),String>{
 pub fn resolve_saved_insert<'a>(item:&SavedInsert,descriptors:&'a[Descriptor])->Result<&'a Descriptor,String>{
     let mut matching=descriptors.iter().filter(|d|d.id==item.settings.plugin_id);
     let first=matching.next().ok_or("Selected library does not contain the required plugin ID")?;
-    if matching.next().is_some(){return Err("Duplicate plugin ID in selected library".into());}Ok(first)
+    if matching.next().is_some(){return Err("Duplicate plugin ID in selected library".into());}
+    // Some external CLAP binaries report the same ID for different products.
+    // Require the saved display name as an additional relink guard; renamed
+    // plugins must be explicitly added again instead of loading old state.
+    if first.name!=item.name{return Err("Plugin ID matched but name differs; add the plugin explicitly instead of relinking".into());}Ok(first)
 }
 pub fn validate_rack(rack:&[RackSpec])->Result<(),String>{
     if rack.len()>MAX_INSERTS{return Err("Maximum four native inserts".into());}
@@ -709,7 +723,7 @@ unsafe fn instrument_blocks(path:&Path,index:u32,settings:Option<&Settings>,mut 
     }
     let scheduled=automation_events(p,settings)?;let mut cursor=0;
     let mut params=Vec::with_capacity(scheduled.len());let mut headers=Vec::<*const clap_event_header>::with_capacity(MAX_NOTE_EVENTS+scheduled.len());
-    validate_instrument(p)?;
+    let (channels,use_midi)=validate_instrument(p)?;let mut midi=Vec::with_capacity(MAX_NOTE_EVENTS);
     if raw.deactivate.is_none()||raw.stop_processing.is_none(){return Err("Incomplete lifecycle".into());}
     if !raw.activate.ok_or("Missing activation")?(p,super::RATE as f64,1,BLOCK as u32){return Err("Instrument activation failed".into());}instance.active=true;
     let delay=latency(p)?;
@@ -722,16 +736,16 @@ unsafe fn instrument_blocks(path:&Path,index:u32,settings:Option<&Settings>,mut 
         if requests.restart.load(Ordering::Acquire){return Err("Instrument requested restart".into());}
         if requests.callback.swap(false,Ordering::AcqRel){if let Some(f)=raw.on_main_thread{f(p);}}
         params.clear();append_automation(&mut params,&scheduled,&mut cursor,time as u64,BLOCK);
-        headers.clear();headers.extend(params.iter().map(|e|&e.header as *const _));headers.extend(events.iter().map(|e|&e.header as *const _));
+        headers.clear();headers.extend(params.iter().map(|e|&e.header as *const _));if use_midi{midi_notes(&events,&mut midi);headers.extend(midi.iter().map(|e|&e.header as *const _));}else{headers.extend(events.iter().map(|e|&e.header as *const _));}
         headers.sort_by_key(|&h|(*h).time);
         let input_events=clap_input_events{ctx:(&mut headers as *mut Vec<*const clap_event_header>).cast(),size:Some(mixed_count),get:Some(mixed_get)};
         for ch in &mut buffer{ch.fill(0.);}
         let mut ptrs=[buffer[0].as_mut_ptr(),buffer[1].as_mut_ptr()];
-        let mut out=clap_audio_buffer{data32:ptrs.as_mut_ptr(),data64:ptr::null_mut(),channel_count:2,latency:0,constant_mask:0};
+        let mut out=clap_audio_buffer{data32:ptrs.as_mut_ptr(),data64:ptr::null_mut(),channel_count:channels,latency:0,constant_mask:0};
         let q=clap_process{steady_time:time,frames_count:BLOCK as u32,transport:ptr::null(),audio_inputs:ptr::null(),audio_outputs:&mut out,audio_inputs_count:0,audio_outputs_count:1,in_events:&input_events,out_events:&out_events};
         if run(p,&q)==CLAP_PROCESS_ERROR||requests.restart.load(Ordering::Acquire)||latency(p)?!=delay{return Err("Instrument reconfiguration or processing failed".into());}
         let mut block=[[0.;2];BLOCK];
-        for ch in 0..2{for i in 0..BLOCK{let v=buffer[ch][if out.constant_mask&(1u64<<ch)!=0{0}else{i}];if !v.is_finite(){return Err("Invalid instrument audio".into());}block[i][ch]=v.clamp(-1.,1.);}}
+        for ch in 0..2{let source=ch.min(channels as usize-1);for i in 0..BLOCK{let v=buffer[source][if out.constant_mask&(1u64<<source)!=0{0}else{i}];if !v.is_finite(){return Err("Invalid instrument audio".into());}block[i][ch]=v.clamp(-1.,1.);}}
         time=time.saturating_add(BLOCK as i64);events.clear();pending=next(delay,Some(&block),&mut events)?;
     }
     drop(instance);Ok(())

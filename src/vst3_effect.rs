@@ -314,10 +314,16 @@ pub unsafe fn blocks(path:&Path,index:i32,settings:&Settings,instrument:bool,rea
     let inputs=if instrument{0}else{1};
     if instance.component.getBusCount(0,0)!=inputs||instance.component.getBusCount(0,1)!=1{return Err("Unsupported VST3 audio bus configuration".into());}
     let mut input_arr:SpeakerArrangement=3;let mut output_arr:SpeakerArrangement=3;
-    ok(p.setBusArrangements(if instrument{ptr::null_mut()}else{&mut input_arr},inputs,&mut output_arr,1),"stereo arrangement")?;
+    // Prefer the advertised instrument output layout. kMono is kSpeakerM,
+    // not the left-only speaker bit. Effects remain stereo.
+    if instrument{let mut info:BusInfo=std::mem::zeroed();ok(instance.component.getBusInfo(0,1,0,&mut info),"instrument bus info")?;
+        output_arr=match info.channelCount{1=>1<<19,2=>3,_=>return Err("Instrument must expose mono or stereo output".into())};
+    }
+    ok(p.setBusArrangements(if instrument{ptr::null_mut()}else{&mut input_arr},inputs,&mut output_arr,1),"audio arrangement")?;
+    let mut output_channels=2;
     for dir in 0..2{if instrument&&dir==0{continue;}
         let mut info:BusInfo=std::mem::zeroed();ok(instance.component.getBusInfo(0,dir,0,&mut info),"bus info")?;
-        if info.channelCount!=2{return Err("Only stereo VST3 audio supported".into());}
+        if dir==1&&instrument&&info.channelCount==1{output_channels=1;}else if info.channelCount!=2{return Err("Unsupported VST3 audio channel count".into());}
         ok(instance.component.activateBus(0,dir,0,1),"activate bus")?;instance.buses[dir as usize]=true;
     }
     if instrument{
@@ -337,7 +343,7 @@ pub unsafe fn blocks(path:&Path,index:i32,settings:&Settings,instrument:bool,rea
         for ch in 0..2{b[ch].fill(0.);for i in 0..N{let x=block[i][ch];if !x.is_finite(){return Err("Invalid VST3 input".into());}a[ch][i]=x.clamp(-1.,1.);}}
         let mut ap=[a[0].as_mut_ptr(),a[1].as_mut_ptr()];let mut bp=[b[0].as_mut_ptr(),b[1].as_mut_ptr()];
         let mut input=AudioBusBuffers{numChannels:2,silenceFlags:0,__field0:AudioBusBuffers__type0{channelBuffers32:ap.as_mut_ptr()}};
-        let mut output=AudioBusBuffers{numChannels:2,silenceFlags:0,__field0:AudioBusBuffers__type0{channelBuffers32:bp.as_mut_ptr()}};
+        let mut output=AudioBusBuffers{numChannels:output_channels,silenceFlags:0,__field0:AudioBusBuffers__type0{channelBuffers32:bp.as_mut_ptr()}};
         let mut data:ProcessData=std::mem::zeroed();data.processMode=mode;data.symbolicSampleSize=0;data.numSamples=N as i32;data.numInputs=inputs;data.numOutputs=1;
         data.inputs=if instrument{ptr::null_mut()}else{&mut input};data.outputs=&mut output;data.inputEvents=if instrument{events.as_ptr()}else{ptr::null_mut()};
         let values=block_values(settings,frame,&mut cursor);
@@ -346,7 +352,7 @@ pub unsafe fn blocks(path:&Path,index:i32,settings:&Settings,instrument:bool,rea
         ok(p.process(&mut data),"process")?;
         if p.getLatencySamples()as usize!=delay{return Err("Dynamic VST3 latency unsupported".into());}
         let mut result=[[0.;2];N];
-        for i in 0..N{for ch in 0..2{let x=if output.silenceFlags&(1<<ch)!=0{0.}else{b[ch][i]};if !x.is_finite(){return Err("Non-finite VST3 output".into());}result[i][ch]=x.clamp(-1.,1.);}}
+        for i in 0..N{for ch in 0..2{let source=ch.min(output_channels as usize-1);let x=if output.silenceFlags&(1<<source)!=0{0.}else{b[source][i]};if !x.is_finite(){return Err("Non-finite VST3 output".into());}result[i][ch]=x.clamp(-1.,1.);}}
         frame=frame.checked_add(N as u64).ok_or("VST3 sample clock overflow")?;pending=next(delay,Some(&result))?;
     }
     ok(p.setProcessing(0),"stop processing")?;instance.processing=false;

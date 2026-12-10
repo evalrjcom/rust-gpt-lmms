@@ -4,7 +4,7 @@ factory::plugin_factory::clap_plugin_factory,ext::audio_ports::{clap_plugin_audi
 use std::{ffi::{c_char,c_void,CStr},ptr};
 use clap_sys::{ext::params::{clap_plugin_params,clap_param_info,CLAP_PARAM_IS_AUTOMATABLE},events::{clap_input_events,clap_output_events,clap_event_param_value,CLAP_EVENT_PARAM_VALUE,CLAP_CORE_EVENT_SPACE_ID}};
 use clap_sys::{ext::{state::clap_plugin_state,latency::clap_plugin_latency},stream::{clap_istream,clap_ostream}};
-use clap_sys::{events::{clap_event_note,CLAP_EVENT_NOTE_ON,CLAP_EVENT_NOTE_OFF},ext::note_ports::{clap_plugin_note_ports,clap_note_port_info,CLAP_NOTE_DIALECT_CLAP}};
+use clap_sys::{events::{clap_event_note,clap_event_midi,CLAP_EVENT_MIDI,CLAP_EVENT_NOTE_ON,CLAP_EVENT_NOTE_OFF},ext::note_ports::{clap_plugin_note_ports,clap_note_port_info,CLAP_NOTE_DIALECT_MIDI}};
 const INSTRUMENT_ID:&[u8]=b"org.rgm.fixture.instrument\0";
 const DELAY:usize=7;
 const ID:&[u8]=b"org.rgm.fixture.gain\0";
@@ -42,21 +42,20 @@ unsafe extern "C" fn process(p:*const clap_plugin,q:*const clap_process)->clap_p
 }
 unsafe fn instrument_process(p:*const clap_plugin,q:&clap_process)->clap_process_status{
     if q.audio_inputs_count!=0||q.audio_outputs_count!=1{return CLAP_PROCESS_ERROR;}
-    let b=&mut *q.audio_outputs;let e=&*q.in_events;let count=e.size.unwrap()(e);let mut at=0;
+    let b=&mut *q.audio_outputs;if b.channel_count!=1{return CLAP_PROCESS_ERROR;}let e=&*q.in_events;let count=e.size.unwrap()(e);let mut at=0;
     let s=state(p);
     for i in 0..q.frames_count{
         while at<count{let h=e.get.unwrap()(e,at);if h.is_null(){return CLAP_PROCESS_ERROR;}if (*h).time>i{break;}
-            if (*h).space_id==CLAP_CORE_EVENT_SPACE_ID&&((*h).type_==CLAP_EVENT_NOTE_ON||(*h).type_==CLAP_EVENT_NOTE_OFF){let n=&*(h as *const clap_event_note);
-                if (0..128).contains(&n.key){s.voices[n.key as usize]=if (*h).type_==CLAP_EVENT_NOTE_ON{n.velocity as f32*0.25}else{0.};}}
+            if (*h).space_id==CLAP_CORE_EVENT_SPACE_ID&&(*h).type_==CLAP_EVENT_MIDI{let n=&*(h as *const clap_event_midi);if n.data[1]<128{s.voices[n.data[1]as usize]=if n.data[0]&0xf0==0x90{n.data[2]as f32/127.*0.25}else{0.};}}
             if (*h).space_id==CLAP_CORE_EVENT_SPACE_ID&&(*h).type_==CLAP_EVENT_PARAM_VALUE{let v=&*(h as *const clap_event_param_value);if v.param_id==17{s.gain=v.value.clamp(0.,2.);}}
             at+=1;
         }
         let amp=(s.voices.iter().sum::<f32>()*s.gain as f32*2.).min(0.9);let v=if (q.steady_time+i as i64)%2==0{amp}else{-amp};
-        for ch in 0..2{*(*b.data32.add(ch)).add(i as usize)=v;}
+        *(*b.data32).add(i as usize)=v;
     }CLAP_PROCESS_CONTINUE
 }
 unsafe extern "C" fn port_count(p: *const clap_plugin,input:bool)->u32{if state(p).instrument&&input{0}else{1}}
-unsafe extern "C" fn port_get(_: *const clap_plugin,i:u32,input:bool,info:*mut clap_audio_port_info)->bool{if i!=0{return false;}let x=&mut *info;*x=std::mem::zeroed();x.id=if input{0}else{1};x.channel_count=2;x.port_type=b"stereo\0".as_ptr().cast();x.in_place_pair=u32::MAX;true}
+unsafe extern "C" fn port_get(p: *const clap_plugin,i:u32,input:bool,info:*mut clap_audio_port_info)->bool{if i!=0{return false;}let x=&mut *info;*x=std::mem::zeroed();x.id=if input{0}else{1};x.channel_count=if state(p).instrument{1}else{2};x.port_type=if state(p).instrument{b"mono\0".as_ptr().cast()}else{b"stereo\0".as_ptr().cast()};x.in_place_pair=u32::MAX;true}
 static mut PORTS:clap_plugin_audio_ports=clap_plugin_audio_ports{count:Some(port_count),get:Some(port_get)};
 unsafe fn apply_events(p:*const clap_plugin,e:&clap_input_events){let n=e.size.unwrap()(e);for i in 0..n{let h=e.get.unwrap()(e,i);if !h.is_null()&&(*h).space_id==CLAP_CORE_EVENT_SPACE_ID&&(*h).type_==CLAP_EVENT_PARAM_VALUE{let v=&*(h as *const clap_event_param_value);if v.param_id==17{state(p).gain=v.value.clamp(0.,2.);}}}}
 unsafe extern "C" fn param_count(_: *const clap_plugin)->u32{1}
@@ -76,7 +75,7 @@ static mut STATE:clap_plugin_state=clap_plugin_state{save:Some(save),load:Some(l
 unsafe extern "C" fn latency(p: *const clap_plugin)->u32{if state(p).instrument{0}else{DELAY as u32}}
 static mut LATENCY:clap_plugin_latency=clap_plugin_latency{get:Some(latency)};
 unsafe extern "C" fn note_count(p:*const clap_plugin,input:bool)->u32{if state(p).instrument&&input{1}else{0}}
-unsafe extern "C" fn note_info(p:*const clap_plugin,i:u32,input:bool,out:*mut clap_note_port_info)->bool{if i!=0||!input||!state(p).instrument{return false;}let n=&mut *out;*n=std::mem::zeroed();n.id=0;n.supported_dialects=CLAP_NOTE_DIALECT_CLAP;n.preferred_dialect=CLAP_NOTE_DIALECT_CLAP;true}
+unsafe extern "C" fn note_info(p:*const clap_plugin,i:u32,input:bool,out:*mut clap_note_port_info)->bool{if i!=0||!input||!state(p).instrument{return false;}let n=&mut *out;*n=std::mem::zeroed();n.id=0;n.supported_dialects=CLAP_NOTE_DIALECT_MIDI;n.preferred_dialect=CLAP_NOTE_DIALECT_MIDI;true}
 static mut NOTE_PORTS:clap_plugin_note_ports=clap_plugin_note_ports{count:Some(note_count),get:Some(note_info)};
 unsafe extern "C" fn extension(_: *const clap_plugin,id:*const c_char)->*const c_void{match CStr::from_ptr(id).to_bytes(){b"clap.gui"=>ptr::addr_of!(GUI).cast(),b"clap.timer-support"=>ptr::addr_of!(GUI_TIMER).cast(),b"clap.note-ports"=>ptr::addr_of!(NOTE_PORTS).cast(),b"clap.audio-ports"=>ptr::addr_of!(PORTS).cast(),b"clap.params"=>ptr::addr_of!(PARAMS).cast(),b"clap.state"=>ptr::addr_of!(STATE).cast(),b"clap.latency"=>ptr::addr_of!(LATENCY).cast(),_=>ptr::null()}}
 unsafe extern "C" fn main_thread(_: *const clap_plugin){}

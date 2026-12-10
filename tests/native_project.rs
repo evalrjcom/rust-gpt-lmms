@@ -14,8 +14,9 @@ fn insert()->SavedInsert{SavedInsert{vst3:false,track:Some(3),instrument:true,na
     let mut p=Project::demo();let a=insert();p.native_rack=Arc::new(vec![a.clone(),a.clone()]);assert!(p.validate().is_err());
     let mut bad=a.clone();bad.track=None;p.native_rack=Arc::new(vec![bad]);assert!(p.validate().is_err());
     let mut bad=a.clone();bad.settings.native_state=Some("not base64!".into());p.native_rack=Arc::new(vec![bad]);assert!(p.validate().is_err());
-    let good=Descriptor{index:19,id:a.settings.plugin_id.clone(),name:"Renamed".into()};let other=Descriptor{index:0,id:"different".into(),name:a.name.clone()};
+    let good=Descriptor{index:19,id:a.settings.plugin_id.clone(),name:a.name.clone()};let other=Descriptor{index:0,id:"different".into(),name:a.name.clone()};
     assert!(resolve_saved_insert(&a,&[other.clone()]).is_err());
+    let mut collision=good.clone();collision.name="Different product with same ID".into();assert!(resolve_saved_insert(&a,&[collision]).is_err());
     assert_eq!(resolve_saved_insert(&a,&[other,good.clone()]).unwrap().index,19);
     assert!(resolve_saved_insert(&a,&[good.clone(),good]).is_err());
 }

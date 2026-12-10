@@ -29,7 +29,7 @@ impl IComponentTrait for Effect{
     unsafe fn setIoMode(&self,_:IoMode)->tresult{kResultOk}
     unsafe fn getBusCount(&self,t:MediaType,d:BusDirection)->i32{if t==0&&(0..=1).contains(&d)&&!(self.instrument&&d==0)||t==1&&d==0&&self.instrument{1}else{0}}
     unsafe fn getBusInfo(&self,t:MediaType,d:BusDirection,i:i32,b:*mut BusInfo)->tresult{
-        if self.getBusCount(t,d)!=1||i!=0||b.is_null(){return kInvalidArgument;}*b=std::mem::zeroed();(*b).channelCount=if t==1{16}else{2};(*b).mediaType=t;(*b).direction=d;kResultOk
+        if self.getBusCount(t,d)!=1||i!=0||b.is_null(){return kInvalidArgument;}*b=std::mem::zeroed();(*b).channelCount=if t==1{16}else if self.instrument{1}else{2};(*b).mediaType=t;(*b).direction=d;kResultOk
     }
     unsafe fn getRoutingInfo(&self,_:*mut RoutingInfo,_:*mut RoutingInfo)->tresult{kNotImplemented}
     unsafe fn activateBus(&self,t:MediaType,d:BusDirection,i:i32,on:TBool)->tresult{if self.getBusCount(t,d)!=1||i!=0{return kInvalidArgument;}let bit=if t==1{4}else{1u8<<d};self.buses.set(if on!=0{self.buses.get()|bit}else{self.buses.get()&!bit});kResultOk}
@@ -42,8 +42,8 @@ impl IComponentTrait for Effect{
     unsafe fn getState(&self,s:*mut IBStream)->tresult{if s.is_null(){return kInvalidArgument;}let mut b=self.gain.get().to_le_bytes();let mut n=0;let r=((*(*s).vtbl).write)(s,b.as_mut_ptr().cast(),4,&mut n);if r==kResultOk&&n==4{kResultOk}else{kResultFalse}}
 }
 impl IAudioProcessorTrait for Effect{
-    unsafe fn setBusArrangements(&self,a:*mut SpeakerArrangement,ni:i32,b:*mut SpeakerArrangement,no:i32)->tresult{if ((self.instrument&&ni==0)||(!self.instrument&&ni==1&&!a.is_null()&&*a==3))&&no==1&&!b.is_null()&&*b==3{kResultOk}else{kResultFalse}}
-    unsafe fn getBusArrangement(&self,_:BusDirection,i:i32,a:*mut SpeakerArrangement)->tresult{if i!=0||a.is_null(){return kInvalidArgument;}*a=3;kResultOk}
+    unsafe fn setBusArrangements(&self,a:*mut SpeakerArrangement,ni:i32,b:*mut SpeakerArrangement,no:i32)->tresult{if ((self.instrument&&ni==0)||(!self.instrument&&ni==1&&!a.is_null()&&*a==3))&&no==1&&!b.is_null()&&*b==if self.instrument{1<<19}else{3}{kResultOk}else{kResultFalse}}
+    unsafe fn getBusArrangement(&self,_:BusDirection,i:i32,a:*mut SpeakerArrangement)->tresult{if i!=0||a.is_null(){return kInvalidArgument;}*a=if self.instrument{1<<19}else{3};kResultOk}
     unsafe fn canProcessSampleSize(&self,s:i32)->tresult{if s==0{kResultOk}else{kResultFalse}}
     unsafe fn getLatencySamples(&self)->u32{if self.instrument{0}else{5}}
     unsafe fn setupProcessing(&self,s:*mut ProcessSetup)->tresult{if s.is_null()||(*s).sampleRate!=44100.||(*s).maxSamplesPerBlock!=256||(*s).symbolicSampleSize!=0{kResultFalse}else{kResultOk}}
@@ -63,7 +63,7 @@ impl IAudioProcessorTrait for Effect{
             if p.inputEvents.is_null(){return kInvalidArgument;}let list=p.inputEvents;let n=((*(*list).vtbl).getEventCount)(list);let mut events=Vec::new();
             for i in 0..n{let mut e:Event=std::mem::zeroed();if ((*(*list).vtbl).getEvent)(list,i,&mut e)!=kResultOk{return kResultFalse;}events.push(e);}
             let mut voices=self.voices.borrow_mut();let b=(*p.outputs).__field0.channelBuffers32;let mut at=0;
-            for i in 0..p.numSamples{apply(i,&mut param_at);while at<events.len()&&events[at].sampleOffset<=i{let e=events[at];if e.r#type==0{let n=e.__field0.noteOn;if (0..128).contains(&n.pitch){voices[n.pitch as usize]=n.velocity;}}else if e.r#type==1{let n=e.__field0.noteOff;if (0..128).contains(&n.pitch){voices[n.pitch as usize]=0.;}}at+=1;}let x=(voices.iter().sum::<f32>()*self.gain.get()*0.5).min(1.);for ch in 0..2{*(*b.add(ch)).add(i as usize)=x;}}
+            for i in 0..p.numSamples{apply(i,&mut param_at);while at<events.len()&&events[at].sampleOffset<=i{let e=events[at];if e.r#type==0{let n=e.__field0.noteOn;if (0..128).contains(&n.pitch){voices[n.pitch as usize]=n.velocity;}}else if e.r#type==1{let n=e.__field0.noteOff;if (0..128).contains(&n.pitch){voices[n.pitch as usize]=0.;}}at+=1;}let x=(voices.iter().sum::<f32>()*self.gain.get()*0.5).min(1.);*(*b).add(i as usize)=x;}
             (*p.outputs).silenceFlags=0;return kResultOk;
         }
         let a=(*p.inputs).__field0.channelBuffers32;let b=(*p.outputs).__field0.channelBuffers32;let mut state=self.delay.borrow_mut();

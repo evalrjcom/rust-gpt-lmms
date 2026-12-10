@@ -116,6 +116,7 @@ def main():
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--plugin", nargs=3, action="append", metavar=("FORMAT", "ROLE", "PATH"), required=True)
     parser.add_argument("--require-effects-both-formats", action="store_true")
+    parser.add_argument("--require-instruments-both-formats", action="store_true")
     args = parser.parse_args()
     exe = args.exe.resolve(strict=True)
     if len(args.plugin) > 16:
@@ -129,14 +130,20 @@ def main():
         print(json.dumps(result, ensure_ascii=False), flush=True)
     gates = {kind: any(r["format"] == kind and r["role"] == "effect" and r["passed"]
                        for r in results) for kind in ("clap", "vst3")}
+    instruments = {kind: any(r["format"] == kind and r["role"] == "instrument" and r["passed"] for r in results) for kind in ("clap", "vst3")}
+    ids = {}
+    for result in results:
+        for item in result.get("classes", []):
+            ids.setdefault((result["format"], item["id"]), []).append({"name": item["name"], "path": result["path"]})
+    collisions = [{"format": kind, "id": ident, "plugins": entries} for (kind, ident), entries in ids.items() if len({e["name"] for e in entries}) > 1]
     report = {"platform": platform.platform(), "commit": os.getenv("GITHUB_SHA"),
               "binary_sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
               "package_versions": os.getenv("RGM_QUALIFICATION_PACKAGES", "not supplied"),
-              "results": results, "effect_gate": gates,
+              "results": results, "effect_gate": gates, "instrument_gate": instruments, "identity_collisions": collisions,
               "physical_hardware_tested": False, "native_gui_tested": False}
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    return 0 if not args.require_effects_both_formats or all(gates.values()) else 1
+    return 0 if (not args.require_effects_both_formats or all(gates.values())) and (not args.require_instruments_both_formats or all(instruments.values())) else 1
 
 if __name__ == "__main__":
     raise SystemExit(main())

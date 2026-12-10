@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.27 — consolidated independent instrument corrections
+- Mono/stereo instrument negotiation and dual-mono routing in CLAP/VST3.
+- CLAP MIDI 1.0 note dialect with preserved offsets.
+- Require independent instrument processing in both formats; report identity collisions and fail closed on mismatched relink names.
+
+
 ## 1.0.0-rc.26 — independent compatibility qualification
 - Bounded native third-party effect render/stream and instrument stream qualification with per-class diagnostics.
 - Require independent CLAP and VST3 effect success on Linux; preserve exact compatibility evidence with packages.

@@ -189,3 +189,20 @@ fn fixture_worker_lifecycle_and_audio(){
     let before=std::fs::read(&output).unwrap();
     assert!(!std::process::Command::new(app).arg("--clap-editor-fixture").arg(&path).arg("1").arg(&input).arg(&output).status().unwrap().success());assert_eq!(std::fs::read(output).unwrap(),before);
 }
+
+#[test]fn clap_automation_exact_offsets_in_effect_and_instrument(){
+    use rust_gpt_lmms::clap_effect::{self,Settings,AutomationPoint,NoteEvent,read_block,write_note_block};
+    use std::{io::Read,process::{Command,Stdio}};
+    let Some(path)=std::env::var_os("RGM_CLAP_FIXTURE")else{return;};let path=std::fs::canonicalize(path).unwrap();
+    let tmp=tempfile::tempdir().unwrap();let input=tmp.path().join("in.raw");let output=tmp.path().join("out.raw");let settings=tmp.path().join("auto.json");
+    let mut s=Settings{plugin_id:"org.rgm.fixture.gain".into(),values:vec![(17,0.5)],wet:1.,native_state:None,automation:vec![AutomationPoint{frame:19,id:17,value:0.25},AutomationPoint{frame:256,id:17,value:0.75}]};
+    clap_effect::save_settings(&settings,&s).unwrap();let pcm=vec![[16000,-16000];530];clap_effect::write_pcm(&input,&pcm).unwrap();
+    let app=env!("CARGO_BIN_EXE_rust-gpt-lmms");
+    assert!(Command::new(app).arg("--clap-render").arg(&path).arg("0").arg(&input).arg(&output).arg(&settings).status().unwrap().success());
+    let a=clap_effect::read_pcm(&output).unwrap();assert_eq!(a.len(),530);assert_eq!(a[18],[8000,-8000]);assert_eq!(a[19],[4000,-4000]);assert_eq!(a[255],[4000,-4000]);assert_eq!(a[256],[12000,-12000]);
+    s.plugin_id="org.rgm.fixture.instrument".into();clap_effect::save_settings(&settings,&s).unwrap();
+    let mut child=Command::new(app).arg("--clap-instrument-stream").arg(&path).arg("1").arg(&settings).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut tx=child.stdin.take().unwrap();let mut rx=child.stdout.take().unwrap();let mut hello=[0;8];rx.read_exact(&mut hello).unwrap();assert_eq!(&hello[..4],b"RGM1");
+    write_note_block(&mut tx,&[NoteEvent{time:0,key:60,velocity:127}]).unwrap();let block=read_block(&mut rx).unwrap().unwrap();
+    assert_eq!(block[18],[0.25;2]);assert_eq!(block[19],[-0.125;2]);write_note_block(&mut tx,&[]).unwrap();assert_eq!(read_block(&mut rx).unwrap().unwrap()[0],[0.375;2]);drop(tx);assert!(child.wait().unwrap().success());
+}

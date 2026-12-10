@@ -30,10 +30,14 @@ unsafe extern "C" fn process(p:*const clap_plugin,q:*const clap_process)->clap_p
     if !state(p).started{return CLAP_PROCESS_ERROR;}let q=&*q;
     if state(p).instrument{return instrument_process(p,q);}
     if q.audio_inputs_count!=1||q.audio_outputs_count!=1{return CLAP_PROCESS_ERROR;}
-    if let Some(e)=q.in_events.as_ref(){apply_events(p,e);}
-    let s=state(p);let gain=s.gain as f32;
+    let s=state(p);let e=&*q.in_events;let n=e.size.unwrap()(e);let mut at=0;
     let a=&*q.audio_inputs;let b=&mut *q.audio_outputs;
-    for i in 0..q.frames_count as usize{for ch in 0..2{let input=*a.data32.add(ch);let output=*b.data32.add(ch);*output.add(i)=s.delay[s.pos][ch];s.delay[s.pos][ch]=*input.add(i)*gain;}s.pos=(s.pos+1)%DELAY;}
+    for i in 0..q.frames_count as usize{
+        while at<n{let h=e.get.unwrap()(e,at);if h.is_null(){return CLAP_PROCESS_ERROR;}if (*h).time>i as u32{break;}
+            if (*h).space_id==CLAP_CORE_EVENT_SPACE_ID&&(*h).type_==CLAP_EVENT_PARAM_VALUE{let v=&*(h as *const clap_event_param_value);if v.param_id==17{s.gain=v.value.clamp(0.,2.);}}at+=1;
+        }
+        for ch in 0..2{let input=*a.data32.add(ch);let output=*b.data32.add(ch);*output.add(i)=s.delay[s.pos][ch];s.delay[s.pos][ch]=*input.add(i)*s.gain as f32;}s.pos=(s.pos+1)%DELAY;
+    }
     CLAP_PROCESS_CONTINUE
 }
 unsafe fn instrument_process(p:*const clap_plugin,q:&clap_process)->clap_process_status{
@@ -44,6 +48,7 @@ unsafe fn instrument_process(p:*const clap_plugin,q:&clap_process)->clap_process
         while at<count{let h=e.get.unwrap()(e,at);if h.is_null(){return CLAP_PROCESS_ERROR;}if (*h).time>i{break;}
             if (*h).space_id==CLAP_CORE_EVENT_SPACE_ID&&((*h).type_==CLAP_EVENT_NOTE_ON||(*h).type_==CLAP_EVENT_NOTE_OFF){let n=&*(h as *const clap_event_note);
                 if (0..128).contains(&n.key){s.voices[n.key as usize]=if (*h).type_==CLAP_EVENT_NOTE_ON{n.velocity as f32*0.25}else{0.};}}
+            if (*h).space_id==CLAP_CORE_EVENT_SPACE_ID&&(*h).type_==CLAP_EVENT_PARAM_VALUE{let v=&*(h as *const clap_event_param_value);if v.param_id==17{s.gain=v.value.clamp(0.,2.);}}
             at+=1;
         }
         let amp=(s.voices.iter().sum::<f32>()*s.gain as f32*2.).min(0.9);let v=if (q.steady_time+i as i64)%2==0{amp}else{-amp};

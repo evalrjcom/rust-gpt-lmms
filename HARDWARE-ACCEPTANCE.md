@@ -12,3 +12,5 @@ Record OS/build SHA, interface model, driver, MIDI controller, actual sample rat
 | Packaging | Fresh standard-user install/extraction on both OSes; verify SHA256SUMS; launch without development toolchain | Package hash, OS version, launch and dependency results; note unsigned status |
 
 Do not mark a gate passed from a fixture alone. Fix observed critical failures and rerun the exact test before stable tagging.
+
+RC23 manual correction: measure an uncorrected loopback take first, then set the observed signed offset in MIDI/Recording (positive = late input). Repeat the same loopback and record residual timing error; check drift separately over longer takes. Correction is limited to ±500 ms, applied to synchronized overdubs only, and must not be treated as automatic calibration.

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.23 — consolidated automation and recording correction
+- CLAP sample-offset parameter events in effect and instrument streams, and offline clip render.
+- Graphical native automation point editor for CLAP and VST3.
+- Manual signed overdub correction, exact sample-offset and correction regressions.
+
+
 ## 1.0.0-rc.22 — consolidated VST3 controller/editor and qualification
 - VST3 controller discovery, initialization and connections; normalized parameter queues and bounded combined preset state.
 - Stopped-transport generic and experimental fixed-size native editor; apply/cancel project settings.

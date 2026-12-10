@@ -104,3 +104,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ### RC22 integrated corrective work
 - Correct VST3 controller COM smart-pointer parameter enumeration compile error; add normalized sample-offset automation points to persistent VST3 presets, shared live/offline block delivery, bounded validation and fixture checks. No extra version bump while RC22 is unpublished. Graphical automation, CLAP timeline automation, physical device measurements and arbitrary native GUI compatibility remain outstanding.
+
+## RC23 integrated automation and recording qualification
+- RC22 published after all CI jobs passed. RC23 adds CLAP timeline automation in clip, live and rack render paths, graphical point editing for both formats, manual signed recording correction and exact sample-offset/recording tests. Actual native GUI, third-party plugin and physical hardware validation still required for stable 1.0.0.

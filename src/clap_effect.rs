@@ -32,7 +32,7 @@ pub struct Settings{pub plugin_id:String,pub values:Vec<(u32,f64)>,pub wet:f64,#
 pub struct AutomationPoint{pub frame:u64,pub id:u32,pub value:f64}
 impl Settings{pub fn validate(&self)->Result<(),String>{if let Some(state)=&self.native_state{decode_state(state)?;}if self.plugin_id.len()>4096||self.values.len()>256||!self.wet.is_finite()||!(0.0..=1.).contains(&self.wet)||self.values.iter().any(|(_,v)|!v.is_finite()){return Err("Invalid effect settings".into());}let mut ids=std::collections::HashSet::new();if self.values.iter().any(|(id,_)|!ids.insert(*id)){return Err("Duplicate parameter ID".into());}
     if self.automation.len()>4096||self.automation.iter().any(|p|p.frame>super::RATE as u64*3600||!p.value.is_finite())||self.automation.windows(2).any(|w|(w[0].frame,w[0].id)>=(w[1].frame,w[1].id)){return Err("Invalid automation points: sort by frame/ID, no duplicates, maximum 4096".into());}Ok(())}
-    pub fn validate_clap(&self)->Result<(),String>{self.validate()?;if !self.automation.is_empty(){return Err("Timeline parameter automation currently requires VST3".into());}Ok(())}
+    pub fn validate_clap(&self)->Result<(),String>{self.validate()}
 }
 pub fn read_json<T:serde::de::DeserializeOwned>(path:&Path)->Result<T,String>{use std::io::Read;let mut b=Vec::new();std::fs::File::open(path).map_err(|e|e.to_string())?.take(2*1024*1024+1).read_to_end(&mut b).map_err(|e|e.to_string())?;if b.len()>2*1024*1024{return Err("Settings file too large".into());}serde_json::from_slice(&b).map_err(|e|e.to_string())}
 pub fn save_settings(path:&Path,s:&Settings)->Result<(),String>{use std::io::Write;s.validate()?;let dir=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));let mut f=tempfile::NamedTempFile::new_in(dir).map_err(|e|e.to_string())?;serde_json::to_writer_pretty(f.as_file_mut(),s).map_err(|e|e.to_string())?;f.flush().map_err(|e|e.to_string())?;f.as_file().sync_all().map_err(|e|e.to_string())?;f.persist(path).map_err(|e|e.to_string())?;Ok(())}
@@ -102,6 +102,36 @@ unsafe fn parameter_info(p:*const clap_plugin)->Result<Vec<(Parameter,*mut c_voi
         result.push((Parameter{id:x.id,name,min:x.min_value,max:x.max_value,value:v.clamp(x.min_value,x.max_value),stepped:x.flags&CLAP_PARAM_IS_STEPPED!=0},x.cookie));
         if result.len()==256{break;}
     }Ok(result)
+}
+// Resolve and validate automation before activation. Cookies are owned by the
+// current plugin instance; never persist them in the project.
+unsafe fn automation_events(p:*const clap_plugin,s:Option<&Settings>)->Result<Vec<(u64,clap_event_param_value)>,String>{
+    let Some(s)=s else{return Ok(Vec::new());};
+    if s.automation.is_empty(){return Ok(Vec::new());}
+    let info=parameter_info(p)?;
+    let mut events=Vec::with_capacity(s.automation.len());
+    for a in &s.automation{
+        let (meta,cookie)=info.iter().find(|(x,_)|x.id==a.id).ok_or("Unknown CLAP automation parameter")?;
+        if a.value<meta.min||a.value>meta.max||(meta.stepped&&a.value.fract()!=0.){return Err(format!("Automation value out of range for {}",meta.name));}
+        events.push((a.frame,clap_event_param_value{header:clap_event_header{size:std::mem::size_of::<clap_event_param_value>()as u32,time:0,space_id:CLAP_CORE_EVENT_SPACE_ID,type_:CLAP_EVENT_PARAM_VALUE,flags:0},param_id:a.id,cookie:*cookie,note_id:-1,port_index:-1,channel:-1,key:-1,value:a.value}));
+    }Ok(events)
+}
+fn append_automation(out:&mut Vec<clap_event_param_value>,scheduled:&[(u64,clap_event_param_value)],cursor:&mut usize,start:u64,count:usize){
+    while let Some((frame,event))=scheduled.get(*cursor){
+        if *frame>=start+count as u64{break;}
+        if *frame>=start{let mut e=*event;e.header.time=(*frame-start)as u32;
+            // A scheduled point at zero overrides the preset's initial value.
+            if let Some(prior)=out.iter_mut().find(|x|x.header.time==e.header.time&&x.param_id==e.param_id){*prior=e;}else{out.push(e);}
+        }*cursor+=1;
+    }
+}
+// Both kinds of events remain alive until process returns. The sorted header
+// pointers are built after filling the vectors, so no reallocation invalidates them.
+unsafe extern "C" fn mixed_count(list:*const clap_input_events)->u32{
+    ((*list).ctx as *const Vec<*const clap_event_header>).as_ref().map_or(0,|v|v.len()as u32)
+}
+unsafe extern "C" fn mixed_get(list:*const clap_input_events,i:u32)->*const clap_event_header{
+    ((*list).ctx as *const Vec<*const clap_event_header>).as_ref().and_then(|v|v.get(i as usize)).copied().unwrap_or(ptr::null())
 }
 fn host_for(requests:&mut Requests)->clap_host{clap_host{clap_version:CLAP_VERSION,host_data:(requests as *mut Requests).cast(),
     name:b"Rust GPT LMMS\0".as_ptr().cast(),vendor:b"Rust GPT LMMS\0".as_ptr().cast(),url:b"https://github.com/evalrjcom/rust-gpt-lmms\0".as_ptr().cast(),version:b"1.0\0".as_ptr().cast(),
@@ -209,6 +239,8 @@ pub unsafe fn render_with_state(path:&Path,index:u32,pcm:&[[i16;2]],settings:Opt
             parameter_events.push(clap_event_param_value{header:clap_event_header{size:std::mem::size_of::<clap_event_param_value>()as u32,time:0,space_id:CLAP_CORE_EVENT_SPACE_ID,type_:CLAP_EVENT_PARAM_VALUE,flags:0},param_id:id,cookie:*cookie,note_id:-1,port_index:-1,channel:-1,key:-1,value:v});
         }
     }
+    let scheduled=automation_events(p,settings)?;let mut cursor=0;
+    let initial=parameter_events;let mut parameter_events=Vec::with_capacity(initial.len()+scheduled.len());
     let wet=settings.map_or(1.,|s|s.wet)as f32;
     if raw.deactivate.is_none()||raw.stop_processing.is_none(){return Err("Incomplete processing lifecycle".into());}
     if !raw.activate.ok_or("Missing activate")?(p,super::RATE as f64,1,BLOCK as u32){return Err("Plugin activation failed".into());}
@@ -231,7 +263,9 @@ pub unsafe fn render_with_state(path:&Path,index:u32,pcm:&[[i16;2]],settings:Opt
         let mut output_ptrs=[result[0].as_mut_ptr(),result[1].as_mut_ptr()];
         let input_buffer=clap_audio_buffer{data32:input_ptrs.as_mut_ptr(),data64:ptr::null_mut(),channel_count:2,latency:0,constant_mask:0};
         let mut output_buffer=clap_audio_buffer{data32:output_ptrs.as_mut_ptr(),data64:ptr::null_mut(),channel_count:2,latency:0,constant_mask:0};
-        events.ctx=if start==0{(&mut parameter_events as *mut Vec<clap_event_param_value>).cast()}else{ptr::null_mut()};
+        parameter_events.clear();if start==0{parameter_events.extend_from_slice(&initial);}
+        append_automation(&mut parameter_events,&scheduled,&mut cursor,start as u64,count);
+        events.ctx=(&mut parameter_events as *mut Vec<clap_event_param_value>).cast();
         let block=clap_process{steady_time:start as i64,frames_count:count as u32,transport:ptr::null(),
             audio_inputs:&input_buffer,audio_outputs:&mut output_buffer,audio_inputs_count:1,audio_outputs_count:1,in_events:&events,out_events:&out_events};
         let status=run(p,&block);
@@ -388,6 +422,8 @@ unsafe fn effect_blocks(path:&Path,index:u32,settings:Option<&Settings>,mut next
         let info=parameter_info(p)?;for &(id,v) in &s.values{let (meta,cookie)=info.iter().find(|(x,_)|x.id==id).ok_or("Unknown parameter")?;
             if v<meta.min||v>meta.max||(meta.stepped&&v.fract()!=0.){return Err("Parameter out of range".into());}
             parameter_events.push(clap_event_param_value{header:clap_event_header{size:std::mem::size_of::<clap_event_param_value>()as u32,time:0,space_id:CLAP_CORE_EVENT_SPACE_ID,type_:CLAP_EVENT_PARAM_VALUE,flags:0},param_id:id,cookie:*cookie,note_id:-1,port_index:-1,channel:-1,key:-1,value:v});}}
+    let scheduled=automation_events(p,settings)?;let mut cursor=0;
+    let initial=parameter_events;let mut parameter_events=Vec::with_capacity(initial.len()+scheduled.len());
     validate_ports(p)?;
     if raw.deactivate.is_none()||raw.stop_processing.is_none(){return Err("Incomplete lifecycle".into());}
     if !raw.activate.ok_or("Missing activation")?(p,super::RATE as f64,1,BLOCK as u32){return Err("Activation failed".into());}instance.active=true;
@@ -399,7 +435,9 @@ unsafe fn effect_blocks(path:&Path,index:u32,settings:Option<&Settings>,mut next
     let mut input=[[0.;BLOCK];2];let mut result=[[0.;BLOCK];2];let mut time=0i64;
     let mut pending=next(delay,None)?;
     while let Some(block)=pending.take(){
-        events.ctx=if time==0{(&mut parameter_events as *mut Vec<clap_event_param_value>).cast()}else{ptr::null_mut()};
+        parameter_events.clear();if time==0{parameter_events.extend_from_slice(&initial);}
+        append_automation(&mut parameter_events,&scheduled,&mut cursor,time as u64,BLOCK);
+        events.ctx=(&mut parameter_events as *mut Vec<clap_event_param_value>).cast();
         if requests.restart.load(Ordering::Acquire){return Err("Plugin requested restart".into());}
         if requests.callback.swap(false,Ordering::AcqRel){if let Some(f)=raw.on_main_thread{f(p);}}
         for ch in 0..2{result[ch].fill(0.);for i in 0..BLOCK{let v=block[i][ch];if !v.is_finite(){return Err("Invalid input".into());}input[ch][i]=v.clamp(-1.,1.);}}
@@ -669,6 +707,8 @@ unsafe fn instrument_blocks(path:&Path,index:u32,settings:Option<&Settings>,mut 
             params.flush.ok_or("Instrument lacks parameter flush")?(p,&input,&output);
         }
     }
+    let scheduled=automation_events(p,settings)?;let mut cursor=0;
+    let mut params=Vec::with_capacity(scheduled.len());let mut headers=Vec::<*const clap_event_header>::with_capacity(MAX_NOTE_EVENTS+scheduled.len());
     validate_instrument(p)?;
     if raw.deactivate.is_none()||raw.stop_processing.is_none(){return Err("Incomplete lifecycle".into());}
     if !raw.activate.ok_or("Missing activation")?(p,super::RATE as f64,1,BLOCK as u32){return Err("Instrument activation failed".into());}instance.active=true;
@@ -681,7 +721,10 @@ unsafe fn instrument_blocks(path:&Path,index:u32,settings:Option<&Settings>,mut 
     while pending{
         if requests.restart.load(Ordering::Acquire){return Err("Instrument requested restart".into());}
         if requests.callback.swap(false,Ordering::AcqRel){if let Some(f)=raw.on_main_thread{f(p);}}
-        let input_events=clap_input_events{ctx:(&mut events as *mut Vec<clap_event_note>).cast(),size:Some(note_count),get:Some(note_get)};
+        params.clear();append_automation(&mut params,&scheduled,&mut cursor,time as u64,BLOCK);
+        headers.clear();headers.extend(params.iter().map(|e|&e.header as *const _));headers.extend(events.iter().map(|e|&e.header as *const _));
+        headers.sort_by_key(|&h|(*h).time);
+        let input_events=clap_input_events{ctx:(&mut headers as *mut Vec<*const clap_event_header>).cast(),size:Some(mixed_count),get:Some(mixed_get)};
         for ch in &mut buffer{ch.fill(0.);}
         let mut ptrs=[buffer[0].as_mut_ptr(),buffer[1].as_mut_ptr()];
         let mut out=clap_audio_buffer{data32:ptrs.as_mut_ptr(),data64:ptr::null_mut(),channel_count:2,latency:0,constant_mask:0};
@@ -827,6 +870,7 @@ pub mod editor {
         let mut host=host_for(&mut context.base);host.host_data=(&mut context as *mut EditorHost).cast();host.get_extension=Some(editor_extension);
         let instance=instance_for(factory,&host,&d.id)?;let p=instance.raw;let raw=&*p;
         if let Some(state)=&settings.native_state{load_state(p,state)?;}
+        let _=automation_events(p,Some(settings))?;
         let info=parameter_info(p)?;let mut events=Vec::new();
         for &(id,v) in &settings.values{
             let (meta,cookie)=info.iter().find(|(x,_)|x.id==id).ok_or("Unknown editor parameter")?;
@@ -871,6 +915,6 @@ pub mod editor {
         let native_state=save_state(p)?;
         let values=if native_state.is_some(){Vec::new()}else{parameter_info(p)?.into_iter().map(|(m,_)|(m.id,m.value)).collect()};
         if native_state.is_none()&&values.is_empty(){return Err("Plugin has no persistable state or writable parameters".into());}
-        let result=Settings{plugin_id:d.id,values,wet:settings.wet,native_state,automation:Vec::new()};result.validate()?;Ok(Some(result))
+        let result=Settings{plugin_id:d.id,values,wet:settings.wet,native_state,automation:settings.automation.clone()};result.validate()?;Ok(Some(result))
     }
 }

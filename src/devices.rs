@@ -90,19 +90,31 @@ impl Capture{
     pub fn seconds(&self)->f32{self.state.frames.load(Ordering::Acquire)as f32/self.rate as f32}
     pub fn full(&self)->bool{self.state.frames.load(Ordering::Acquire)>=self.rate as usize*30}
     pub fn failed(&self)->bool{self.state.failed.load(Ordering::Acquire)}
-    pub fn finish(self)->Result<AudioClip,String>{
+    pub fn finish(self,offset_ms:i32)->Result<AudioClip,String>{
         drop(self.stream);
         let bar=active_bar(&self.state.gate).ok_or("No recording started; arm cancelled")?;
         let b=self.state.pcm.lock().map_err(|_|"Recording lock failed".to_string())?;
         if self.state.failed.load(Ordering::Acquire){return Err("Audio input error; incomplete take discarded".into());}
         if b.is_empty(){return Err("No audio frames captured".into());}
-        let pcm=resample(&b,self.state.channels,self.rate)?;
+        let pcm=compensate(resample(&b,self.state.channels,self.rate)?,offset_ms)?;
         AudioClip::from_pcm(format!("Recording {} Hz",RATE),pcm,bar)
     }
+}
+// Positive offsets remove measured late-arriving frames; negative offsets
+// insert silence for early captures. This is a manual correction, not a
+// measured device latency or sample clock drift compensation.
+fn compensate(mut pcm:Vec<[i16;2]>,ms:i32)->Result<Vec<[i16;2]>,String>{
+    if !(-500..=500).contains(&ms){return Err("Recording correction outside ±500 ms".into());}
+    let n=((ms.unsigned_abs()as u64*RATE as u64+500)/1000)as usize;
+    if ms>0{if n>=pcm.len(){return Err("Recording shorter than correction".into());}pcm.drain(..n);}
+    else if ms<0{if pcm.len()+n>rust_gpt_lmms::media::MAX_AUDIO_FRAMES{return Err("Corrected recording exceeds duration limit".into());}
+        let mut out=vec![[0;2];n];out.append(&mut pcm);pcm=out;
+    }Ok(pcm)
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn manual_recording_offset(){let a=vec![[123,-123];1000];assert_eq!(compensate(a.clone(),10).unwrap().len(),559);let b=compensate(a.clone(),-10).unwrap();assert_eq!(b.len(),1441);assert_eq!(b[440],[0;2]);assert_eq!(b[441],[123,-123]);assert!(compensate(a.clone(),501).is_err());assert!(compensate(a,500).is_err());}
     #[test]fn arm_only_on_bar_boundary(){let g=AtomicUsize::new(WAIT);on_song_step(&g,15);assert_eq!(g.load(Ordering::Relaxed),WAIT);on_song_step(&g,16);assert_eq!(active_bar(&g),Some(1));on_song_step(&g,32);assert_eq!(active_bar(&g),Some(1));}
     #[test]fn capture_gate_and_bound(){let gate=Arc::new(AtomicUsize::new(WAIT));let s=InputState{pcm:Mutex::new(Vec::with_capacity(4)),monitor:None,gate:gate.clone(),frames:AtomicUsize::new(0),failed:AtomicBool::new(false),channels:2,limit:4};s.append(&[0.5f32;4],|x|x);assert_eq!(s.frames.load(Ordering::Relaxed),0);gate.store(2,Ordering::Release);s.append(&[f32::NAN,2.,-2.,0.4,0.5,0.6],|x|x);assert_eq!(*s.pcm.lock().unwrap(),vec![0.,1.,-1.,0.4]);assert_eq!(s.frames.load(Ordering::Relaxed),2);}
     #[test]fn monitor_queue_stereo_and_underrun(){let mut q=MonitorBuffer{samples:VecDeque::with_capacity(4),capacity:4,prefill:2,primed:false};assert_eq!(q.pop_frame(2),[0.;2]);q.push(&[1.,2.,3.,4.,5.,6.],2);assert_eq!(q.pop_frame(2),[3.,4.]);assert_eq!(q.pop_frame(2),[5.,6.]);assert_eq!(q.pop_frame(2),[0.;2]);}

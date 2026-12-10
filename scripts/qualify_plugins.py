@@ -127,10 +127,38 @@ def probe(exe, kind, role, path, test_gui=False):
         out["error"] = str(exc)
     return out
 
+def qualification_gate(results):
+    # A duplicated format/class ID in distinct modules is ambiguous even if
+    # both descriptors use exactly the same display name.
+    ids = {}
+    for result in results:
+        for item in result.get("classes", []):
+            ids.setdefault((result["format"], item["id"]), []).append(
+                {"name": item["name"], "path": result["path"]})
+    collisions = [{"format": kind, "id": ident, "plugins": entries}
+                  for (kind, ident), entries in ids.items()
+                  if len({e["path"] for e in entries}) > 1 or
+                     len({e["name"] for e in entries}) > 1]
+    return bool(results) and all(r.get("passed") is True for r in results), collisions
+
+def self_test():
+    first = {"format": "clap", "path": "a.clap", "passed": True,
+             "classes": [{"id": "shared", "name": "Same"}]}
+    second = {"format": "clap", "path": "b.clap", "passed": False,
+              "classes": [{"id": "shared", "name": "Same"}]}
+    assert qualification_gate([first]) == (True, [])
+    passed, collisions = qualification_gate([first, second])
+    assert not passed and len(collisions) == 1
+    assert qualification_gate([]) == (False, [])
+    second["format"] = "vst3"
+    assert qualification_gate([first, second]) == (False, [])
+    print("Qualification gate regression tests passed (synthetic only).")
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exe", type=Path, required=True)
-    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--exe", type=Path)
+    parser.add_argument("--report", type=Path)
     parser.add_argument("--plugin", nargs=3, action="append", metavar=("FORMAT", "ROLE", "PATH"), default=[])
     parser.add_argument("--dpf-root", type=Path, help="Extracted trusted DISTRHO v1.7 archive; select only the six named test configurations")
     parser.add_argument("--require-effects-both-formats", action="store_true")
@@ -138,7 +166,13 @@ def main():
     parser.add_argument("--test-gui", action="store_true")
     parser.add_argument("--require-editors-both-formats", action="store_true")
     parser.add_argument("--require-all-editors", action="store_true")
+    parser.add_argument("--require-all-processing", action="store_true", help="require every selected plugin to process and reject ambiguous identities")
     args = parser.parse_args()
+    if args.self_test:
+        self_test()
+        return 0
+    if not args.exe or not args.report:
+        parser.error("--exe and --report are required")
     exe = args.exe.resolve(strict=True)
     if args.dpf_root:
         root = args.dpf_root.resolve(strict=True)
@@ -167,22 +201,18 @@ def main():
     gates = {kind: any(r["format"] == kind and r["role"] == "effect" and r["passed"]
                        for r in results) for kind in ("clap", "vst3")}
     instruments = {kind: any(r["format"] == kind and r["role"] == "instrument" and r["passed"] for r in results) for kind in ("clap", "vst3")}
-    ids = {}
-    for result in results:
-        for item in result.get("classes", []):
-            ids.setdefault((result["format"], item["id"]), []).append({"name": item["name"], "path": result["path"]})
-    collisions = [{"format": kind, "id": ident, "plugins": entries} for (kind, ident), entries in ids.items() if len({e["name"] for e in entries}) > 1]
+    all_processing, collisions = qualification_gate(results)
     editors = {kind: any(r["format"] == kind and any(c.get("editor_passed") for c in r.get("classes", [])) for r in results) for kind in ("clap", "vst3")}
     all_editors = bool(results) and all(any(c.get("editor_passed") for c in r.get("classes", [])) for r in results)
     report = {"platform": platform.platform(), "commit": os.getenv("GITHUB_SHA"),
               "binary_sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
               "package_versions": os.getenv("RGM_QUALIFICATION_PACKAGES", "not supplied"),
               "upstream_archive_sha256": os.getenv("RGM_QUALIFICATION_ARCHIVE_SHA256"),
-              "results": results, "effect_gate": gates, "instrument_gate": instruments, "identity_collisions": collisions,
+              "results": results, "effect_gate": gates, "instrument_gate": instruments, "identity_collisions": collisions, "all_selected_processing_passed": all_processing,
               "physical_hardware_tested": False, "native_gui_tested": args.test_gui or args.require_editors_both_formats or args.require_all_editors, "editor_gate": editors, "all_selected_editors_passed": all_editors}
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    return 0 if (not args.require_effects_both_formats or all(gates.values())) and (not args.require_instruments_both_formats or all(instruments.values())) and (not args.require_editors_both_formats or all(editors.values())) and (not args.require_all_editors or all_editors) else 1
+    return 0 if (not args.require_effects_both_formats or all(gates.values())) and (not args.require_instruments_both_formats or all(instruments.values())) and (not args.require_editors_both_formats or all(editors.values())) and (not args.require_all_editors or all_editors) and (not args.require_all_processing or (all_processing and not collisions)) else 1
 
 if __name__ == "__main__":
     raise SystemExit(main())

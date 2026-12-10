@@ -23,15 +23,21 @@ impl AudioClip {
     pub fn source_frames(&self)->usize{self.trim_end.saturating_sub(self.trim_start)}
     pub fn frames(&self) -> usize {self.warped.as_ref().map_or(self.source_frames(),|v|v.len())}
     pub fn stored_frames(&self)->usize{self.pcm.len()+self.warped.as_ref().map_or(0,|v|v.len())}
-    pub fn warp_to(&mut self,target:usize)->Result<(),String>{let v=stretch(&self.pcm[self.trim_start..self.trim_end],target)?;self.warped=Some(Arc::new(v));Ok(())}
+    pub fn warp_to(&mut self,target:usize)->Result<(),String>{
+        // Public clip fields may be invalid during edits; reject before slicing.
+        self.validate()?;let v=stretch(&self.pcm[self.trim_start..self.trim_end],target)?;self.warped=Some(Arc::new(v));Ok(())}
     pub fn sample(&self, i: usize) -> Option<[f32;2]> {
         if i >= self.frames() {return None;}
-        let a = if let Some(v)=&self.warped{v[i]}else{self.pcm[self.trim_start+i]};
+        // Bounds-check even for an unvalidated clip without adding a full validation pass to each sample.
+        let a = if let Some(v)=&self.warped{*v.get(i)?}else{*self.pcm.get(self.trim_start.checked_add(i)?)?};
         let f = (self.fade as usize * RATE as usize / 1000).min(self.frames()/2);
         let env = if f == 0 {1.0} else {(i.min(self.frames()-1-i) as f32/f as f32).min(1.0)};
         Some([a[0] as f32/32768.0*env,a[1] as f32/32768.0*env])
     }
-    pub fn sample_at(&self,pos:f64)->Option<[f32;2]>{let i=pos as usize;let a=self.sample(i)?;let b=self.sample(i+1).unwrap_or(a);let f=pos.fract()as f32;Some([a[0]+(b[0]-a[0])*f,a[1]+(b[1]-a[1])*f])}
+    pub fn sample_at(&self,pos:f64)->Option<[f32;2]>{
+        // Floating-point casts saturate: negative/NaN positions must not alias frame zero.
+        if !pos.is_finite()||pos<0.||pos>=self.frames() as f64{return None;}
+        let i=pos as usize;let a=self.sample(i)?;let b=self.sample(i+1).unwrap_or(a);let f=pos.fract()as f32;Some([a[0]+(b[0]-a[0])*f,a[1]+(b[1]-a[1])*f])}
     pub fn from_pcm(name: String, pcm: Vec<[i16;2]>, start_bar:u8) -> Result<Self,String> {
         let n=pcm.len(); let a=Self{name,pcm:Arc::new(pcm),start_bar,trim_start:0,trim_end:n,fade:5,sampler:false,warped:None}; a.validate()?;Ok(a)
     }
@@ -62,7 +68,8 @@ pub fn export_clip_source(path:&Path,clip:&AudioClip)->Result<(),String>{
     tmp.persist_noclobber(path).map_err(|e|e.to_string())?;Ok(())
 }
 pub fn resample(raw:&[f32], channels:usize, rate:u32)->Result<Vec<[i16;2]>,String>{
-    if channels==0 || rate==0 || raw.len()<channels {return Err("Empty or invalid PCM".into());}
+    // Reject unsupported channel layouts, incomplete frames and invalid rates.
+    if !(1..=2).contains(&channels) || !(8000..=192000).contains(&rate) || raw.len()<channels || raw.len()%channels!=0 {return Err("Empty or invalid PCM".into());}
     let frames=raw.len()/channels;
     let n=((frames as u64*RATE as u64/rate as u64) as usize).min(MAX_AUDIO_FRAMES);
     if n==0 {return Err("Empty audio".into());}
@@ -108,6 +115,8 @@ pub fn stretch(src:&[[i16;2]],target:usize)->Result<Vec<[i16;2]>,String>{
     if src.len()<W || target<W || target>MAX_AUDIO_FRAMES || target*4<src.len() || target>src.len()*4{return Err("Warp requires at least 1024 frames and a 0.25–4x duration ratio, max 30 seconds".into());}
     if target==src.len(){return Ok(src.to_vec());}
     let mut out=vec![[0i16;2];target];out[..W].copy_from_slice(&src[..W]);
+    // A single output window has no hop to place; avoid division by zero.
+    if target==W{return Ok(out);}
     let ratio=(src.len()-W)as f64/(target-W)as f64;
     let mut pos=H;
     while pos<target {
@@ -144,5 +153,33 @@ use super::*;
         export_clip_source(&p,&clip).unwrap();let r=hound::WavReader::open(&p).unwrap();assert_eq!(r.spec().sample_rate,RATE);
         assert_eq!(r.into_samples::<i16>().collect::<Result<Vec<_>,_>>().unwrap(),pcm.into_iter().flatten().collect::<Vec<_>>());
         let before=std::fs::read(&p).unwrap();assert!(export_clip_source(&p,&clip).is_err());assert_eq!(std::fs::read(&p).unwrap(),before);
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    #[test]
+    fn invalid_clip_edit_does_not_panic_or_change_warp() {
+        let mut a=AudioClip::from_pcm("test".into(),vec![[1;2];4096],0).unwrap();
+        a.trim_end=5000;
+        assert!(a.warp_to(2048).is_err());assert!(a.warped.is_none());
+        assert!(a.sample(4500).is_none());
+        a.trim_start=usize::MAX-4;a.trim_end=usize::MAX;
+        assert!(a.sample(2).is_none());
+    }
+    #[test]
+    fn invalid_sample_positions_and_partial_pcm_rejected() {
+        let a=AudioClip::from_pcm("test".into(),vec![[1;2];1024],0).unwrap();
+        for pos in [f64::NAN,f64::INFINITY,f64::NEG_INFINITY,-0.1,1024.]{assert!(a.sample_at(pos).is_none());}
+        assert!(a.sample_at(0.5).is_some());
+        assert!(resample(&[0.;3],2,RATE).is_err());
+        assert!(resample(&[0.;6],3,RATE).is_err());
+        assert!(resample(&[0.;2],2,0).is_err());
+    }
+    #[test]
+    fn one_window_stretch_has_defined_output() {
+        let a=vec![[100,-100];2048];
+        assert_eq!(stretch(&a,1024).unwrap(),a[..1024]);
     }
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.31 — consolidated corrective audit candidate
+- Allocate distinct melodic MIDI channels, reject excess active melodic tracks and sequential MIDI format 2, bound input reads and atomically install MIDI exports.
+- Prevent invalid clip trim ranges and nonfinite sample positions from causing panic or invalid audio; reject incomplete/unsupported PCM and define the single-window stretch case.
+- Require all selected independent plugin processing checks and reject ambiguous native identities in CI; add regression tests for qualification, MIDI and audio media.
+- Add package-bound physical hardware acceptance reporting; no physical results claimed. Candidate requires new CI and physical qualification before stable publication.
+
 ## 1.0.0-rc.30 — consolidated cross-platform qualification
 - Require all six independent processing and native editor/preset recall checks on Windows as well as Linux.
 - Use the fixed upstream DISTRHO v1.7 Windows x64 archive, log its SHA-256, and select only the named test plugins.

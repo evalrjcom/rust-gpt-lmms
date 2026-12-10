@@ -15,6 +15,10 @@ jobs:
       - name: Resolve one dependency lock for this candidate
         run: cargo generate-lockfile
       - run: cargo test --locked --no-default-features
+      - name: Verify hardware acceptance record tooling (synthetic only)
+        run: |
+          python3 scripts/hardware_acceptance.py --self-test
+          python3 scripts/qualify_plugins.py --self-test
       - uses: actions/upload-artifact@v4
         with:
           name: candidate-cargo-lock
@@ -119,7 +123,7 @@ jobs:
             --plugin vst3 effect /usr/lib/vst3/MVerb.vst3 \
             --plugin clap instrument "$clap_inst" \
             --plugin vst3 instrument /usr/lib/vst3/Nekobi.vst3 \
-            --require-effects-both-formats --require-instruments-both-formats --require-editors-both-formats --require-all-editors
+            --require-effects-both-formats --require-instruments-both-formats --require-editors-both-formats --require-all-editors --require-all-processing
       - name: Windows independent plugin and native GUI qualification
         if: runner.os == 'Windows'
         timeout-minutes: 10
@@ -136,7 +140,7 @@ jobs:
           $env:RGM_QUALIFICATION_ARCHIVE_SHA256 = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           $env:RGM_QUALIFICATION_PACKAGES = 'DISTRHO DPF-Plugins v1.7 win64 official release'
           Expand-Archive -Path $archive -DestinationPath $root -Force
-          python scripts/qualify_plugins.py --exe target/release/rust-gpt-lmms.exe --report qualification/plugins.json --dpf-root $root --require-effects-both-formats --require-instruments-both-formats --require-editors-both-formats --require-all-editors
+          python scripts/qualify_plugins.py --exe target/release/rust-gpt-lmms.exe --report qualification/plugins.json --dpf-root $root --require-effects-both-formats --require-instruments-both-formats --require-editors-both-formats --require-all-editors --require-all-processing
           if ($LASTEXITCODE -ne 0) { throw "Windows independent plugin qualification failed: $LASTEXITCODE" }
       - name: Preserve independent plugin qualification evidence
         if: always()

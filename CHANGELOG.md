@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1 — GUI hotfix
+- Corrected the FLTK view selector label so arrangement, session and mixer are three flat choices.
+- Validated session playback and peak meters in a Linux virtual desktop using a virtual audio output.
+
+
 ## 0.3.0 — hybrid workstation prerelease
 - Four reusable patterns per track, independent arrangement clips, same-track drag movement and pattern copy.
 - Session clip and scene launch/stop quantized to bar boundaries.

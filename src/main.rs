@@ -20,7 +20,7 @@ fn text(s: &str,x: i32,y: i32,w: i32,h: i32,col: u32) {
     draw::draw_text2(s,x,y,w,h,Align::Left | Align::Inside);
 }
 #[derive(Clone, Copy)]
-enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8), Page(usize), Swing(f32), Metronome(bool), Auto(bool,usize,Option<f32>), ResizeNote(usize,usize,usize), AudioSlot(usize), Warp(usize), Fx(usize,f32), Bus(u8), MixerFx(usize,f32), SfLoad, SfRemove, SfPreset(usize), SfPage(i32), TrackPage(usize), PitchPage(usize), ImportSongMidi, ImportLmms, RenameTrack, Autosave, Quit, Smoke(usize), MonitorToggle, CapturePoll, CaptureFinish, ClapEffect, ClapInstrument, LiveClapSelect, LiveClapBypass, LiveClapRemove, LiveClapRelink, CancelExport }
+enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8), Page(usize), Swing(f32), Metronome(bool), Auto(bool,usize,Option<f32>), ResizeNote(usize,usize,usize), AudioSlot(usize), Warp(usize), Fx(usize,f32), Bus(u8), MixerFx(usize,f32), SfLoad, SfRemove, SfPreset(usize), SfPage(i32), TrackPage(usize), PitchPage(usize), ImportSongMidi, ImportLmms, RenameTrack, Autosave, Quit, Smoke(usize), MonitorToggle, CapturePoll, CaptureFinish, ClapEffect, ClapInstrument, LiveClapSelect, LiveClapBypass, LiveClapRemove, LiveClapRelink, LiveClapEditor, CancelExport }
 struct State {
     p: Project, selected: usize, playhead: Arc<AtomicUsize>,
     undo: Vec<Project>, redo: Vec<Project>,
@@ -388,7 +388,47 @@ fn render_stress()->Result<(),String>{
     if n!=RATE as usize*2||peak<0.01{return Err(format!("Stress render invalid duration or peak: {n}, {peak}"));}
     let elapsed=start.elapsed().as_secs_f64();println!("16-track dense render: {n} frames, {:.3}s elapsed, {:.2}x real time, peak {:.3}",elapsed,2.0/elapsed.max(0.000001),peak);Ok(())
 }
+// Native GUI workers must initialize and pump windows on their process main
+// thread, not the enlarged-stack audio/render worker thread.
+#[inline(never)]
+fn plugin_editor_worker(fixture:bool)->Result<(),String>{
+    use rust_gpt_lmms::clap_effect::{self,editor::Action};
+    let args:Vec<_>=std::env::args_os().collect();
+    if args.len()!=6{return Err("Invalid editor arguments".into());}
+    let path=std::path::Path::new(&args[2]);let index=args[3].to_str().and_then(|s|s.parse::<u32>().ok()).ok_or("Invalid editor index")?;
+    let settings=clap_effect::read_json::<clap_effect::Settings>(std::path::Path::new(&args[4]))?;
+    let output=std::path::Path::new(&args[5]);
+    let result=if fixture{
+        let deadline=std::time::Instant::now()+Duration::from_secs(3);
+        unsafe{clap_effect::editor::edit(path,index,&settings,||{std::thread::sleep(Duration::from_millis(5));if std::time::Instant::now()>=deadline{Action::Cancel}else{Action::Continue}})}?
+    }else{
+        let _app=app::App::default().with_scheme(app::Scheme::Gtk);
+        let (tx,rx)=app::channel::<Action>();let mut win=Window::new(100,100,440,105,"Native plugin editor");
+        let _label=Frame::new(12,8,416,40,"Edit the plugin window, then apply or cancel.");
+        let mut apply=Button::new(12,60,204,32,"Apply and close");apply.set_callback(move |_|tx.send(Action::Apply));
+        let mut cancel=Button::new(224,60,204,32,"Cancel");cancel.set_callback(move |_|tx.send(Action::Cancel));
+        win.end();win.set_callback(move |_|tx.send(Action::Cancel));win.show();
+        let result=unsafe{clap_effect::editor::edit(path,index,&settings,||{
+            app::check();std::thread::sleep(Duration::from_millis(8));rx.recv().unwrap_or(Action::Continue)
+        })};win.hide();result?
+    };
+    if let Some(s)=result{clap_effect::save_settings(output,&s)?;}Ok(())
+}
+fn edit_native_config(c:&live_insert::Config)->Result<Option<rust_gpt_lmms::clap_effect::Settings>,String>{
+    use std::ffi::OsStr;use rust_gpt_lmms::clap_effect;
+    let input=c.settings.as_ref().ok_or("Missing linked plugin settings")?;
+    let tmp=tempfile::tempdir().map_err(|e|e.to_string())?;let old=tmp.path().join("old.json");let new=tmp.path().join("new.json");
+    clap_effect::save_settings(&old,input)?;let index=c.index.to_string();
+    run_worker_timeout(&[OsStr::new("--clap-editor"),c.path.as_os_str(),OsStr::new(&index),old.as_os_str(),new.as_os_str()],600)?;
+    if !new.is_file(){return Ok(None);}
+    let result:clap_effect::Settings=clap_effect::read_json(&new)?;result.validate()?;
+    if result.plugin_id!=input.plugin_id||result.wet!=input.wet{return Err("Editor returned incompatible settings".into());}Ok(Some(result))
+}
 fn main() {
+    let command=std::env::args_os().nth(1);
+    if command.as_deref().is_some_and(|v|v=="--clap-editor"||v=="--clap-editor-fixture"){
+        if let Err(e)=plugin_editor_worker(command.as_deref().is_some_and(|v|v=="--clap-editor-fixture")){eprintln!("Editor: {e}");std::process::exit(1);}return;
+    }
     if std::env::args_os().any(|a|a=="--render-stress-test"){if let Err(e)=render_stress(){eprintln!("{e}");std::process::exit(1);}return;}
     // Large project deserialization and render construction need more than
     // the default Windows executable stack in debug builds.
@@ -425,7 +465,7 @@ fn desktop_main(){
     let mut capture:Option<(usize,usize,bool,devices::Capture,Option<Sink>)>=None;
     let mut export:Option<export_job::Job>=None;
     let mut midi_input:Option<midir::MidiInputConnection<()>>=None;
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC18");
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC19");
     win.set_color(c(BG));
     let mut viewport=fltk::group::Scroll::new(0,0,1120,768,"");
     viewport.set_type(fltk::group::ScrollType::Both);
@@ -499,8 +539,8 @@ fn desktop_main(){
             text("BUS AND MASTER PROCESSING",x+555,y+42,500,28,TEXT);
             for (i,(label,v)) in [("Bus A gain",p.mixer.bus_gain[0]),("Bus B gain",p.mixer.bus_gain[1]),("Bus A comp",p.mixer.bus_compression[0]),("Bus B comp",p.mixer.bus_compression[1]),("Master comp",p.mixer.master_compression),("Reverb return",p.mixer.reverb_return)].into_iter().enumerate(){let yy=y+85+i as i32*55;text(label,x+555,yy,135,28,TEXT);rect(x+695,yy+9,370,12,LINE);rect(x+695,yy+9,(370.*v)as i32,12,GREEN);}
             text("NATIVE CLAP RACK  •  Saved plugin IDs and settings  •  Relink trusted libraries after opening",x+10,y+430,1070,26,TEXT);
-            for (i,label) in ["Add / replace","Bypass / enable","Remove","Relink saved plugin"].into_iter().enumerate(){let xx=x+10+i as i32*190;rect(xx,y+463,180,35,LINE);text(label,xx+10,y+463,170,35,TEXT);}
-            text(&format!("{}/4 inserts • {} linked",p.native_rack.len(),model.live_clap.len()),x+780,y+463,300,35,TEXT);
+            for (i,label) in ["Add / replace","Bypass / enable","Remove","Relink saved plugin","Native editor"].into_iter().enumerate(){let xx=x+10+i as i32*190;rect(xx,y+463,180,35,LINE);text(label,xx+10,y+463,170,35,TEXT);}
+            text(&format!("{}/4 inserts • {} linked",p.native_rack.len(),model.live_clap.len()),x+970,y+463,115,35,TEXT);
             for (n,s) in p.native_rack.iter().enumerate(){let linked=model.live_clap.iter().find(|c|matches_saved(c,s));
                 let state=if s.bypass{"Bypassed"}else if let Some(c)=linked{if c.failed.load(Ordering::Acquire){"Dry fallback"}else{"Linked"}}else{"Needs relink"};
                 let label=format!("{} • {}{} • {:.0}% wet • {}",s.track.map_or_else(||"Master".into(),|t|format!("Track {}",t+1)),if s.instrument{"Instrument: "}else{""},s.name,s.settings.wet*100.,state);
@@ -667,7 +707,7 @@ fn desktop_main(){
         }
         if view==8{
             if !matches!(e,Event::Push|Event::Drag){return false;}
-            if e==Event::Push&&(10..770).contains(&x)&&(463..498).contains(&y){match (x-10)/190{0=>s.send(Msg::LiveClapSelect),1=>s.send(Msg::LiveClapBypass),2=>s.send(Msg::LiveClapRemove),3=>s.send(Msg::LiveClapRelink),_=>{}}}
+            if e==Event::Push&&(10..960).contains(&x)&&(463..498).contains(&y){match (x-10)/190{0=>s.send(Msg::LiveClapSelect),1=>s.send(Msg::LiveClapBypass),2=>s.send(Msg::LiveClapRemove),3=>s.send(Msg::LiveClapRelink),4=>s.send(Msg::LiveClapEditor),_=>{}}}
             else if (160..500).contains(&x)&&(85..305).contains(&y){s.send(Msg::Fx(((y-85)/55)as usize,(x-160)as f32/340.));}
             else if (695..1065).contains(&x)&&(85..415).contains(&y){s.send(Msg::MixerFx(((y-85)/55)as usize,(x-695)as f32/370.));}
             else if e==Event::Push&&(10..505).contains(&x)&&(315..350).contains(&y){s.send(Msg::Bus(((x-10)/165)as u8));}return true;
@@ -938,6 +978,22 @@ fn desktop_main(){
                         },Ok(None)=>{},Err(e)=>status.set_label(&e)}
                     }
                 }
+                Msg::LiveClapEditor=>{
+                    if st.recording{status.set_label("Finish recording before opening the native editor");}
+                    else if let Some(i)=choose_saved_insert(&st.p.native_rack,st.selected){
+                        let saved=st.p.native_rack[i].clone();
+                        if let Some(pos)=st.live_clap.iter().position(|c|matches_saved(c,&saved)){
+                            if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);
+                            status.set_label("Native editor open • apply or cancel in the separate window");app::flush();
+                            match edit_native_config(&st.live_clap[pos]){
+                                Ok(Some(settings))=>{Arc::make_mut(&mut st.p.native_rack)[i].settings=settings.clone();
+                                    st.live_clap[pos].settings=Some(settings);dirty=true;status.set_label("Native editor settings applied; press Play");},
+                                Ok(None)=>status.set_label("Native editor cancelled; settings unchanged"),
+                                Err(e)=>status.set_label(&format!("Native editor unavailable: {e}"))
+                            }
+                        }else{status.set_label("Relink the saved plugin before opening its editor");}
+                    }
+                }
                 Msg::LiveClapBypass=>if let Some(i)=choose_saved_insert(&st.p.native_rack,st.selected){
                     let saved=&mut Arc::make_mut(&mut st.p.native_rack)[i];saved.bypass=!saved.bypass;let v=saved.bypass;let target=saved.track;
                     if let Some(c)=st.live_clap.iter().find(|c|c.track==target){c.bypass.store(v,Ordering::Release);if v{c.clear_notes();}}
@@ -1031,7 +1087,7 @@ fn desktop_main(){
             if dirty {
                 if st.undo.len() >= 64 { st.undo.remove(0); }
                 st.undo.push(before); st.redo.clear();unsaved=true;
-                if !matches!(m,Msg::ImportSongMidi|Msg::ImportLmms|Msg::ImportMidi|Msg::Capture|Msg::CaptureFinish|Msg::ClapEffect|Msg::ClapInstrument|Msg::LiveClapSelect|Msg::LiveClapBypass|Msg::LiveClapRemove){status.set_label("Edited • Playback updates live; save to keep changes.");}
+                if !matches!(m,Msg::ImportSongMidi|Msg::ImportLmms|Msg::ImportMidi|Msg::Capture|Msg::CaptureFinish|Msg::ClapEffect|Msg::ClapInstrument|Msg::LiveClapSelect|Msg::LiveClapBypass|Msg::LiveClapRemove|Msg::LiveClapEditor){status.set_label("Edited • Playback updates live; save to keep changes.");}
             }
             if dirty || matches!(m,Msg::Undo|Msg::Redo|Msg::New|Msg::Demo|Msg::Open) {
                 let saved_project=st.p.clone();reconcile_native(&saved_project,&mut st.live_clap);
@@ -1039,7 +1095,7 @@ fn desktop_main(){
             }
             refresh(&st,&mut selected,&mut voice,&mut gain,&mut pan,&mut mute,&mut solo,&mut bpm,&mut master);
             pattern.set_value(st.p.preview as i32);page.set_value(st.page as i32);track_page.set_value(st.track_page as i32);pitch_page.set_value(st.pitch_page as i32);swing.set_value(st.p.swing as f64);metro.set_value(st.p.metronome);
-            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC18 *"}else{"Rust GPT LMMS — 1.0 RC18"});
+            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC19 *"}else{"Rust GPT LMMS — 1.0 RC19"});
             drop(st); editor.redraw();
         }
     }

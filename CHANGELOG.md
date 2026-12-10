@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.19 — native floating editor
+- Stopped-transport floating CLAP GUI worker, timer/main-thread callbacks and parameter flush.
+- Apply/cancel native editor state into portable saved rack; failure leaves prior settings.
+- Deterministic native GUI ABI fixture and state regression.
+
+
 ## 1.0.0-rc.18 — portable saved native rack
 - Save native rack identity, routing, bypass and bounded presets with project/recovery; never save executable paths.
 - Explicit trusted relink, ID verification and unresolved-plugin playback/export protection.

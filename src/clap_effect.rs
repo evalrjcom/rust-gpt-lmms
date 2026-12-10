@@ -747,3 +747,120 @@ pub unsafe fn export_native_stems(dir:&Path,p:&super::Project,mode:super::Mode,r
         }installed.push(path.clone());
     }Ok(paths)
 }
+
+/// Floating native editor, while the plugin is inactive. This is deliberately
+/// separate from audio workers: all GUI and timer callbacks run on the
+/// editor process's main thread. No project ever launches an editor itself.
+pub mod editor {
+    use super::*;
+    use clap_sys::ext::{gui::{clap_host_gui,clap_plugin_gui},timer_support::{clap_host_timer_support,clap_plugin_timer_support},params::clap_host_params};
+    use std::{sync::{Mutex,atomic::{AtomicU8,AtomicU32}},time::{Duration,Instant}};
+    #[derive(Clone,Copy,PartialEq,Eq)]pub enum Action{Continue,Apply,Cancel}
+    struct Timer{id:u32,period:Duration,next:Instant}
+    #[repr(C)]
+    struct EditorHost{base:Requests,closed:AtomicU8,flush:AtomicBool,timers:Mutex<Vec<Timer>>,next_id:AtomicU32}
+    unsafe fn ctx(h:*const clap_host)->&'static EditorHost{&*((*h).host_data as *const EditorHost)}
+    unsafe extern "C" fn gui_closed(h:*const clap_host,destroyed:bool){ctx(h).closed.store(if destroyed{2}else{1},Ordering::Release);}
+    unsafe extern "C" fn gui_hide(h:*const clap_host)->bool{ctx(h).closed.store(1,Ordering::Release);true}
+    unsafe extern "C" fn gui_show(_: *const clap_host)->bool{false}
+    unsafe extern "C" fn resize(_: *const clap_host,_:u32,_:u32)->bool{false}
+    unsafe extern "C" fn resize_hints(_: *const clap_host){}
+    static GUI:clap_host_gui=clap_host_gui{resize_hints_changed:Some(resize_hints),request_resize:Some(resize),request_show:Some(gui_show),request_hide:Some(gui_hide),closed:Some(gui_closed)};
+    unsafe extern "C" fn timer_add(h:*const clap_host,ms:u32,out:*mut u32)->bool{
+        if out.is_null()||ms==0||ms>60000{return false;}
+        let c=ctx(h);let Ok(mut timers)=c.timers.lock()else{return false;};if timers.len()>=32{return false;}
+        let id=c.next_id.fetch_add(1,Ordering::Relaxed);if id==u32::MAX{return false;}
+        let period=Duration::from_millis(ms as u64);timers.push(Timer{id,period,next:Instant::now()+period});*out=id;true
+    }
+    unsafe extern "C" fn timer_remove(h:*const clap_host,id:u32)->bool{
+        let Ok(mut timers)=ctx(h).timers.lock()else{return false;};let before=timers.len();timers.retain(|t|t.id!=id);before!=timers.len()
+    }
+    static TIMERS:clap_host_timer_support=clap_host_timer_support{register_timer:Some(timer_add),unregister_timer:Some(timer_remove)};
+    unsafe extern "C" fn param_rescan(_: *const clap_host,_:u32){}
+    unsafe extern "C" fn param_clear(_: *const clap_host,_:u32,_:u32){}
+    unsafe extern "C" fn param_flush(h:*const clap_host){ctx(h).flush.store(true,Ordering::Release);}
+    static PARAMS:clap_host_params=clap_host_params{rescan:Some(param_rescan),clear:Some(param_clear),request_flush:Some(param_flush)};
+    unsafe extern "C" fn editor_extension(_: *const clap_host,id:*const c_char)->*const c_void{
+        if id.is_null(){return ptr::null();}
+        match CStr::from_ptr(id).to_bytes(){b"clap.gui"=>(&GUI as *const clap_host_gui).cast(),b"clap.timer-support"=>(&TIMERS as *const clap_host_timer_support).cast(),b"clap.params"=>(&PARAMS as *const clap_host_params).cast(),_=>ptr::null()}
+    }
+    // The editor is inactive; acknowledge parameter notifications without
+    // recording automation. Parameter values/state are captured after closing.
+    unsafe extern "C" fn accept_event(_: *const clap_output_events,event:*const clap_event_header)->bool{
+        !event.is_null()&&(*event).space_id==CLAP_CORE_EVENT_SPACE_ID&&(*event).size>=std::mem::size_of::<clap_event_header>()as u32
+    }
+    unsafe fn flush(p:*const clap_plugin,values:&mut Vec<clap_event_param_value>)->Result<(),String>{
+        let get=(*p).get_extension.ok_or("Missing plugin extensions")?;
+        let Some(params)=(get(p,b"clap.params\0".as_ptr().cast())as *const clap_plugin_params).as_ref()else{
+            return if values.is_empty(){Ok(())}else{Err("Plugin has no parameters".into())};
+        };
+        let input=clap_input_events{ctx:(values as *mut Vec<clap_event_param_value>).cast(),size:Some(event_count),get:Some(event_get)};
+        let output=clap_output_events{ctx:ptr::null_mut(),try_push:Some(accept_event)};
+        params.flush.ok_or("Plugin lacks parameter flush")?(p,&input,&output);Ok(())
+    }
+    struct GuiGuard<'a>{p:*const clap_plugin,gui:&'a clap_plugin_gui,closed:&'a AtomicU8}
+    impl Drop for GuiGuard<'_>{fn drop(&mut self){unsafe{
+        // A plugin may already have destroyed its window; destroy is still
+        // required as the acknowledgement, but hide is not.
+        if self.closed.load(Ordering::Acquire)!=2{if let Some(hide)=self.gui.hide{let _=hide(self.p);}}
+        if let Some(destroy)=self.gui.destroy{destroy(self.p);}
+    }}}
+    /// # Safety
+    /// Trusted native code only, in the editor worker on its main thread.
+    /// Pump must process native window messages and return a user decision.
+    pub unsafe fn edit(path:&Path,index:u32,settings:&Settings,mut pump:impl FnMut()->Action)->Result<Option<Settings>,String>{
+        settings.validate()?;
+        let entry=Entry::open(path)?;let factory=entry.factory()?;
+        let d=list(factory)?.into_iter().find(|d|d.index==index).ok_or("Plugin index unavailable")?;
+        if d.id!=settings.plugin_id{return Err("Plugin identity mismatch".into());}
+        let mut context=EditorHost{base:Requests{restart:AtomicBool::new(false),callback:AtomicBool::new(false)},closed:AtomicU8::new(0),flush:AtomicBool::new(false),timers:Mutex::new(Vec::new()),next_id:AtomicU32::new(1)};
+        let mut host=host_for(&mut context.base);host.host_data=(&mut context as *mut EditorHost).cast();host.get_extension=Some(editor_extension);
+        let instance=instance_for(factory,&host,&d.id)?;let p=instance.raw;let raw=&*p;
+        if let Some(state)=&settings.native_state{load_state(p,state)?;}
+        let info=parameter_info(p)?;let mut events=Vec::new();
+        for &(id,v) in &settings.values{
+            let (meta,cookie)=info.iter().find(|(x,_)|x.id==id).ok_or("Unknown editor parameter")?;
+            if v<meta.min||v>meta.max||(meta.stepped&&v.fract()!=0.){return Err("Editor parameter out of range".into());}
+            events.push(clap_event_param_value{header:clap_event_header{size:std::mem::size_of::<clap_event_param_value>()as u32,time:0,space_id:CLAP_CORE_EVENT_SPACE_ID,type_:CLAP_EVENT_PARAM_VALUE,flags:0},param_id:id,cookie:*cookie,note_id:-1,port_index:-1,channel:-1,key:-1,value:v});
+        }
+        if !events.is_empty(){flush(p,&mut events)?;events.clear();}
+        let ext=raw.get_extension.ok_or("Missing plugin extensions")?;
+        let gui=(ext(p,b"clap.gui\0".as_ptr().cast())as *const clap_plugin_gui).as_ref().ok_or("Plugin has no native editor")?;
+        #[cfg(target_os="windows")]let api=b"win32\0";
+        #[cfg(target_os="linux")]let api=b"x11\0";
+        #[cfg(not(any(target_os="windows",target_os="linux")))]let api=b"unsupported\0";
+        let supported=gui.is_api_supported.ok_or("Missing editor API check")?;
+        let api=if supported(p,api.as_ptr().cast(),true){api.as_ptr().cast()}else if supported(p,ptr::null(),true){ptr::null()}else{return Err("Plugin does not support a floating native editor on this platform".into());};
+        if gui.destroy.is_none()||gui.hide.is_none(){return Err("Incomplete editor lifecycle".into());}
+        if !gui.create.ok_or("Missing editor create")?(p,api,true){return Err("Editor creation failed".into());}
+        let guard=GuiGuard{p,gui,closed:&context.closed};
+        if let Some(title)=gui.suggest_title{let text=CString::new(format!("Rust GPT LMMS — {}",d.name)).map_err(|_|"Invalid editor title")?;title(p,text.as_ptr());}
+        if !gui.show.ok_or("Missing editor show")?(p){return Err("Editor show failed".into());}
+        let timer=(ext(p,b"clap.timer-support\0".as_ptr().cast())as *const clap_plugin_timer_support).as_ref().and_then(|x|x.on_timer);
+        let decision=loop{
+            let choice=pump();
+            if choice!=Action::Continue{break choice;}
+            if context.closed.load(Ordering::Acquire)!=0{break Action::Apply;}
+            if context.base.callback.swap(false,Ordering::AcqRel){if let Some(f)=raw.on_main_thread{f(p);}}
+            if context.flush.swap(false,Ordering::AcqRel){flush(p,&mut events)?;}
+            if let Some(on_timer)=timer{
+                let now=Instant::now();let due={
+                    let mut timers=context.timers.lock().map_err(|_|"Editor timer lock poisoned")?;
+                    timers.iter_mut().filter_map(|t|if now>=t.next{t.next=now+t.period;Some(t.id)}else{None}).collect::<Vec<_>>()
+                };
+                for id in due{
+                    if context.closed.load(Ordering::Acquire)!=0{break;}
+                    let still_registered=context.timers.lock().map_err(|_|"Editor timer lock poisoned")?.iter().any(|t|t.id==id);
+                    if still_registered{on_timer(p,id);}
+                }
+            }
+        };
+        if decision==Action::Apply&&context.flush.swap(false,Ordering::AcqRel){flush(p,&mut events)?;}
+        drop(guard);
+        if decision==Action::Cancel{return Ok(None);}
+        let native_state=save_state(p)?;
+        let values=if native_state.is_some(){Vec::new()}else{parameter_info(p)?.into_iter().map(|(m,_)|(m.id,m.value)).collect()};
+        if native_state.is_none()&&values.is_empty(){return Err("Plugin has no persistable state or writable parameters".into());}
+        let result=Settings{plugin_id:d.id,values,wet:settings.wet,native_state};result.validate()?;Ok(Some(result))
+    }
+}

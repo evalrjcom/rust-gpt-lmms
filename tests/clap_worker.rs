@@ -175,3 +175,17 @@ fn fixture_worker_lifecycle_and_audio(){
     assert_eq!(std::fs::read_dir(&stems).unwrap().count(),rust_gpt_lmms::TRACKS);
     let before=std::fs::read(&stem).unwrap();assert!(!std::process::Command::new(app).arg("--clap-stems").arg(&project).arg("pattern").arg(&request).arg(&stems).status().unwrap().success());assert_eq!(std::fs::read(stem).unwrap(),before);
 }
+
+#[test]fn native_editor_timer_close_and_state_roundtrip(){
+    use rust_gpt_lmms::clap_effect::{Settings,save_settings,read_json};
+    use base64::{Engine as _,engine::general_purpose::STANDARD};
+    let Some(path)=std::env::var_os("RGM_CLAP_FIXTURE")else{return;};let path=std::fs::canonicalize(path).unwrap();
+    let temp=tempfile::tempdir().unwrap();let input=temp.path().join("in.json");let output=temp.path().join("out.json");
+    let settings=Settings{plugin_id:"org.rgm.fixture.gain".into(),values:vec![(17,0.25)],wet:0.5,native_state:None};save_settings(&input,&settings).unwrap();
+    let app=env!("CARGO_BIN_EXE_rust-gpt-lmms");
+    assert!(std::process::Command::new(app).arg("--clap-editor-fixture").arg(&path).arg("0").arg(&input).arg(&output).status().unwrap().success());
+    let result:Settings=read_json(&output).unwrap();assert_eq!(result.plugin_id,settings.plugin_id);assert_eq!(result.wet,0.5);assert!(result.values.is_empty());
+    assert_eq!(STANDARD.decode(result.native_state.unwrap()).unwrap(),0.75f64.to_le_bytes());
+    let before=std::fs::read(&output).unwrap();
+    assert!(!std::process::Command::new(app).arg("--clap-editor-fixture").arg(&path).arg("1").arg(&input).arg(&output).status().unwrap().success());assert_eq!(std::fs::read(output).unwrap(),before);
+}

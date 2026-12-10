@@ -89,3 +89,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC18 persistent native rack
 - RC16/17 both published after successful core, Windows/Linux desktop and integration jobs. Persist portable native plugin IDs, target, bypass and settings in projects and recovery, with no executable path or index. Explicit per-session trusted relink, stable ID verification, missing-plugin blocking, legacy migration and undo/redo handling. Native GUI, VST3 and physical hardware remain release gates.
+
+## RC19 floating native editor milestone
+- RC18 published after all core, desktop and release jobs passed. Add experimental stopped-transport floating CLAP editor worker with main-thread callbacks, bounded timers, inactive parameter flush and atomic preset/state capture. Test-only GUI ABI fixture validates close and state round-trip; real third-party editor windows, embedded GUI, VST3, physical devices and remaining release gates are open.

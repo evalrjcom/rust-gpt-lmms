@@ -116,3 +116,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC25 consolidated software reliability candidate
 - RC24 all CI jobs and publication passed. Add explicit session audio device selection, reset calibration when hardware changes, source-only WAV export for physical measurement, all-notes-off/reset handling, and shared CI dependency lock plus exact package commit identity. Software candidate remains prerelease until measured hardware and real third-party plugin evidence are available. Do not endlessly add unrelated features to substitute for the outstanding physical release gates.
+
+## RC26 independent plugin qualification candidate
+- RC25 published after successful locked Windows/Linux builds. Replace fixture-only compatibility claims with an independent, named DISTRHO effect gate and per-class instrument diagnostics in Linux CI; preserve exact binary/commit/package evidence. At least one actual stereo effect per format must render and stream successfully. Real third-party native editors, Windows external plugin checks and physical hardware are still manual stable release gates; stop version churn if no software failures remain and obtain actual evidence.

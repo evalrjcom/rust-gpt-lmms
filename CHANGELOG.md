@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.0-rc.26 — independent compatibility qualification
+- Bounded native third-party effect render/stream and instrument stream qualification with per-class diagnostics.
+- Require independent CLAP and VST3 effect success on Linux; preserve exact compatibility evidence with packages.
+
+
 ## 1.0.0-rc.25 — consolidated device and release reliability
 - Explicit input/output device selection with calibration and monitor reset.
 - Raw clip source WAV export and no-clobber PCM round-trip regression.

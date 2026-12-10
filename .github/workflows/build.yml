@@ -101,6 +101,331 @@ jobs:
         run: |
           printf 'pcm.!default { type null }\nctl.!default { type hw card 0 }\n' > "$RUNNER_TEMP/rgm-asound.conf"
           ALSA_CONFIG_PATH="$RUNNER_TEMP/rgm-asound.conf" timeout 30s target/release/rust-gpt-lmms --audio-smoke-test
+      - name: Install independent DISTRHO compatibility plugins
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y --no-install-recommends dpf-plugins-clap dpf-plugins-vst3
+      - name: Real third-party CLAP and VST3 compatibility qualification
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          export RGM_QUALIFICATION_PACKAGES="$(dpkg-query -W dpf-plugins-clap dpf-plugins-vst3)"
+          # Only use explicitly named libraries from the installed distro packages.
+          clap_eq=$(dpkg -L dpf-plugins-clap | grep -E '/3BandEQ\.clap        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package
+          Copy-Item target/release/rust-gpt-lmms.exe,README.md,CHANGELOG.md,HARDWARE-ACCEPTANCE.md,Cargo.lock package/
+          Set-Content -Path package/BUILD-COMMIT.txt -Value $env:GITHUB_SHA
+          Compress-Archive -Path package/* -DestinationPath rust-gpt-lmms-windows-x64.zip
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: |
+          printf '%s\n' "$GITHUB_SHA" > BUILD-COMMIT.txt
+          tar -czf rust-gpt-lmms-linux-x64.tar.gz -C target/release rust-gpt-lmms -C ../.. README.md CHANGELOG.md HARDWARE-ACCEPTANCE.md Cargo.lock BUILD-COMMIT.txt qualification/plugins.json scripts/qualify_plugins.py
+      - name: Validate extracted Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "rgm-package-check"
+          Expand-Archive -Path rust-gpt-lmms-windows-x64.zip -DestinationPath $dest -Force
+          foreach ($name in @("rust-gpt-lmms.exe","README.md","CHANGELOG.md","HARDWARE-ACCEPTANCE.md","Cargo.lock","BUILD-COMMIT.txt")) {
+            if (-not (Test-Path (Join-Path $dest $name) -PathType Leaf)) { throw "Missing packaged file $name" }
+          }
+          if ((Get-Content (Join-Path $dest "BUILD-COMMIT.txt")).Trim() -ne $env:GITHUB_SHA) { throw "Package SHA mismatch" }
+          $p = Start-Process -FilePath (Join-Path $dest "rust-gpt-lmms.exe") -WorkingDirectory $dest -ArgumentList '--render-stress-test' -PassThru -Wait -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "Packaged binary failed: $($p.ExitCode)" }
+      - name: Validate extracted Linux package
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          dest=$(mktemp -d)
+          tar -xzf rust-gpt-lmms-linux-x64.tar.gz -C "$dest"
+          cd "$dest"
+          test -x rust-gpt-lmms
+          test -s README.md && test -s CHANGELOG.md && test -s HARDWARE-ACCEPTANCE.md
+          test -s Cargo.lock && test "$(cat BUILD-COMMIT.txt)" = "$GITHUB_SHA"
+          test -s qualification/plugins.json
+          timeout 60s ./rust-gpt-lmms --render-stress-test
+          timeout 30s xvfb-run -a ./rust-gpt-lmms --automation-gui-smoke
+      - name: Windows executable
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-gpt-lmms-windows-x64
+          path: rust-gpt-lmms-windows-x64.zip
+          if-no-files-found: error
+      - name: Linux executable
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-gpt-lmms-linux-x64
+          path: rust-gpt-lmms-linux-x64.tar.gz
+          if-no-files-found: error
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [core, desktop]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rust-gpt-lmms-*
+          path: dist
+          merge-multiple: true
+      - name: Prepare verified release bundle
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - name: Preserve checksummed packages before release publication
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-release-bundle
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish versioned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+          test -n "$version"
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            # A previously published tag must resolve to the exact tested SHA;
+            # never treat an unrelated older artifact as this run's release.
+            actual=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+            if [ "$actual" != "$GITHUB_SHA" ]; then
+              echo "::error::Existing release $tag points to $actual, not $GITHUB_SHA"
+              exit 1
+            fi
+            echo "Release $tag already exists for this verified SHA."
+            exit 0
+          fi
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "Rust GPT LMMS $tag" --notes-file CHANGELOG.md --prerelease
+ | head -1)
+          clap_rev=$(dpkg -L dpf-plugins-clap | grep -E '/MVerb\.clap        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package
+          Copy-Item target/release/rust-gpt-lmms.exe,README.md,CHANGELOG.md,HARDWARE-ACCEPTANCE.md,Cargo.lock package/
+          Set-Content -Path package/BUILD-COMMIT.txt -Value $env:GITHUB_SHA
+          Compress-Archive -Path package/* -DestinationPath rust-gpt-lmms-windows-x64.zip
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: |
+          printf '%s\n' "$GITHUB_SHA" > BUILD-COMMIT.txt
+          tar -czf rust-gpt-lmms-linux-x64.tar.gz -C target/release rust-gpt-lmms -C ../.. README.md CHANGELOG.md HARDWARE-ACCEPTANCE.md Cargo.lock BUILD-COMMIT.txt
+      - name: Validate extracted Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "rgm-package-check"
+          Expand-Archive -Path rust-gpt-lmms-windows-x64.zip -DestinationPath $dest -Force
+          foreach ($name in @("rust-gpt-lmms.exe","README.md","CHANGELOG.md","HARDWARE-ACCEPTANCE.md","Cargo.lock","BUILD-COMMIT.txt")) {
+            if (-not (Test-Path (Join-Path $dest $name) -PathType Leaf)) { throw "Missing packaged file $name" }
+          }
+          if ((Get-Content (Join-Path $dest "BUILD-COMMIT.txt")).Trim() -ne $env:GITHUB_SHA) { throw "Package SHA mismatch" }
+          $p = Start-Process -FilePath (Join-Path $dest "rust-gpt-lmms.exe") -WorkingDirectory $dest -ArgumentList '--render-stress-test' -PassThru -Wait -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "Packaged binary failed: $($p.ExitCode)" }
+      - name: Validate extracted Linux package
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          dest=$(mktemp -d)
+          tar -xzf rust-gpt-lmms-linux-x64.tar.gz -C "$dest"
+          cd "$dest"
+          test -x rust-gpt-lmms
+          test -s README.md && test -s CHANGELOG.md && test -s HARDWARE-ACCEPTANCE.md
+          test -s Cargo.lock && test "$(cat BUILD-COMMIT.txt)" = "$GITHUB_SHA"
+          timeout 60s ./rust-gpt-lmms --render-stress-test
+          timeout 30s xvfb-run -a ./rust-gpt-lmms --automation-gui-smoke
+      - name: Windows executable
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-gpt-lmms-windows-x64
+          path: rust-gpt-lmms-windows-x64.zip
+          if-no-files-found: error
+      - name: Linux executable
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-gpt-lmms-linux-x64
+          path: rust-gpt-lmms-linux-x64.tar.gz
+          if-no-files-found: error
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [core, desktop]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rust-gpt-lmms-*
+          path: dist
+          merge-multiple: true
+      - name: Prepare verified release bundle
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - name: Preserve checksummed packages before release publication
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-release-bundle
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish versioned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+          test -n "$version"
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            # A previously published tag must resolve to the exact tested SHA;
+            # never treat an unrelated older artifact as this run's release.
+            actual=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+            if [ "$actual" != "$GITHUB_SHA" ]; then
+              echo "::error::Existing release $tag points to $actual, not $GITHUB_SHA"
+              exit 1
+            fi
+            echo "Release $tag already exists for this verified SHA."
+            exit 0
+          fi
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "Rust GPT LMMS $tag" --notes-file CHANGELOG.md --prerelease
+ | head -1)
+          clap_inst=$(dpkg -L dpf-plugins-clap | grep -E '/Nekobi\.clap        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package
+          Copy-Item target/release/rust-gpt-lmms.exe,README.md,CHANGELOG.md,HARDWARE-ACCEPTANCE.md,Cargo.lock package/
+          Set-Content -Path package/BUILD-COMMIT.txt -Value $env:GITHUB_SHA
+          Compress-Archive -Path package/* -DestinationPath rust-gpt-lmms-windows-x64.zip
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: |
+          printf '%s\n' "$GITHUB_SHA" > BUILD-COMMIT.txt
+          tar -czf rust-gpt-lmms-linux-x64.tar.gz -C target/release rust-gpt-lmms -C ../.. README.md CHANGELOG.md HARDWARE-ACCEPTANCE.md Cargo.lock BUILD-COMMIT.txt
+      - name: Validate extracted Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "rgm-package-check"
+          Expand-Archive -Path rust-gpt-lmms-windows-x64.zip -DestinationPath $dest -Force
+          foreach ($name in @("rust-gpt-lmms.exe","README.md","CHANGELOG.md","HARDWARE-ACCEPTANCE.md","Cargo.lock","BUILD-COMMIT.txt")) {
+            if (-not (Test-Path (Join-Path $dest $name) -PathType Leaf)) { throw "Missing packaged file $name" }
+          }
+          if ((Get-Content (Join-Path $dest "BUILD-COMMIT.txt")).Trim() -ne $env:GITHUB_SHA) { throw "Package SHA mismatch" }
+          $p = Start-Process -FilePath (Join-Path $dest "rust-gpt-lmms.exe") -WorkingDirectory $dest -ArgumentList '--render-stress-test' -PassThru -Wait -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "Packaged binary failed: $($p.ExitCode)" }
+      - name: Validate extracted Linux package
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          dest=$(mktemp -d)
+          tar -xzf rust-gpt-lmms-linux-x64.tar.gz -C "$dest"
+          cd "$dest"
+          test -x rust-gpt-lmms
+          test -s README.md && test -s CHANGELOG.md && test -s HARDWARE-ACCEPTANCE.md
+          test -s Cargo.lock && test "$(cat BUILD-COMMIT.txt)" = "$GITHUB_SHA"
+          timeout 60s ./rust-gpt-lmms --render-stress-test
+          timeout 30s xvfb-run -a ./rust-gpt-lmms --automation-gui-smoke
+      - name: Windows executable
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-gpt-lmms-windows-x64
+          path: rust-gpt-lmms-windows-x64.zip
+          if-no-files-found: error
+      - name: Linux executable
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-gpt-lmms-linux-x64
+          path: rust-gpt-lmms-linux-x64.tar.gz
+          if-no-files-found: error
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [core, desktop]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rust-gpt-lmms-*
+          path: dist
+          merge-multiple: true
+      - name: Prepare verified release bundle
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - name: Preserve checksummed packages before release publication
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-release-bundle
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish versioned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+          test -n "$version"
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            # A previously published tag must resolve to the exact tested SHA;
+            # never treat an unrelated older artifact as this run's release.
+            actual=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+            if [ "$actual" != "$GITHUB_SHA" ]; then
+              echo "::error::Existing release $tag points to $actual, not $GITHUB_SHA"
+              exit 1
+            fi
+            echo "Release $tag already exists for this verified SHA."
+            exit 0
+          fi
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "Rust GPT LMMS $tag" --notes-file CHANGELOG.md --prerelease
+ | head -1)
+          timeout 240s xvfb-run -a python3 scripts/qualify_plugins.py \
+            --exe target/release/rust-gpt-lmms --report qualification/plugins.json \
+            --plugin clap effect "$clap_eq" --plugin clap effect "$clap_rev" \
+            --plugin vst3 effect /usr/lib/vst3/3BandEQ.vst3 \
+            --plugin vst3 effect /usr/lib/vst3/MVerb.vst3 \
+            --plugin clap instrument "$clap_inst" \
+            --plugin vst3 instrument /usr/lib/vst3/Nekobi.vst3 \
+            --require-effects-both-formats
+      - name: Preserve independent plugin qualification evidence
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: third-party-plugin-qualification
+          path: qualification/plugins.json
+          if-no-files-found: warn
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh

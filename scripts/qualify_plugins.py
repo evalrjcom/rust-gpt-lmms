@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Bounded compatibility probe of explicitly selected, trusted audio plugins.
+
+Not a sandbox. Run only plugins you trust, preferably on a disposable CI
+machine. A pass covers the specific binary, class and tested operations, not
+arbitrary plugins, GUI compatibility, or physical audio hardware.
+"""
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import struct
+import subprocess
+import tempfile
+
+BLOCK = 256
+BLOCKS = 256
+RATE = 44100
+TIMEOUT = 30
+
+def run(exe, *args, data=None):
+    result = subprocess.run([str(exe), *map(str, args)], input=data or b"",
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            timeout=TIMEOUT, check=False)
+    if result.returncode:
+        raise RuntimeError(f"worker exit {result.returncode}: " +
+                           result.stderr.decode("utf-8", "replace")[-2000:])
+    return result.stdout
+
+def pcm_signal():
+    return b"".join(struct.pack("<hh", int(8000 * math.sin(2*math.pi*220*i/RATE)),
+                                int(6000 * math.sin(2*math.pi*330*i/RATE)))
+                    for i in range(BLOCK * BLOCKS))
+
+def float_signal():
+    return b"".join(struct.pack("<ff", l / 32768.0, r / 32768.0)
+                    for l, r in struct.iter_unpack("<hh", pcm_signal()))
+
+def notes():
+    blocks = []
+    for i in range(BLOCKS):
+        if i == 0:
+            blocks.append(struct.pack("<HHBB", 1, 0, 60, 100))
+        elif i == BLOCKS // 2:
+            blocks.append(struct.pack("<HHBB", 1, 0, 60, 0))
+        else:
+            blocks.append(struct.pack("<H", 0))
+    return b"".join(blocks)
+
+def check_stream(raw):
+    if len(raw) != 8 + BLOCKS * BLOCK * 8 or raw[:4] != b"RGM1":
+        raise ValueError("invalid stream framing or length")
+    latency, = struct.unpack_from("<I", raw, 4)
+    if latency > RATE * 2:
+        raise ValueError("unsupported reported latency")
+    values = [x[0] for x in struct.iter_unpack("<f", raw[8:])]
+    if not all(math.isfinite(v) for v in values):
+        raise ValueError("nonfinite stream samples")
+    peak = max(map(abs, values), default=0)
+    if peak < 1e-6:
+        raise ValueError("silent output from non-silent test")
+    return {"latency_frames": latency, "peak": peak, "frames": BLOCKS * BLOCK}
+
+def probe(exe, kind, role, path):
+    out = {"format": kind, "role": role, "path": str(path), "passed": False}
+    try:
+        path = path.resolve(strict=True)
+        with tempfile.TemporaryDirectory(prefix="rgm-qualification-") as tmp:
+            tmp = Path(tmp)
+            scan = tmp / "scan.json"
+            run(exe, f"--{kind}-scan", path, scan)
+            desc = json.loads(scan.read_text(encoding="utf-8"))
+            if not desc:
+                raise ValueError("no audio plugin class discovered")
+            out["classes"] = []
+            for item in desc[:16]:
+                row = {"id": item["id"], "name": item["name"], "passed": False}
+                out["classes"].append(row)
+                try:
+                    preset = tmp / "settings.json"
+                    preset.write_text(json.dumps({"plugin_id": item["id"], "values": [],
+                                                   "wet": 1.0, "native_state": None}), encoding="utf-8")
+                    if role == "effect":
+                        source, dest = tmp / "in.pcm", tmp / "out.pcm"
+                        payload = pcm_signal()
+                        source.write_bytes(payload)
+                        dest.unlink(missing_ok=True)
+                        if kind == "clap":
+                            run(exe, "--clap-render", path, item["index"], source, dest, preset)
+                        else:
+                            run(exe, "--vst3-render", path, item["index"], item["id"], source, dest, "1.0")
+                        raw = dest.read_bytes()
+                        if len(raw) != len(payload) or not any(raw):
+                            raise ValueError("offline render wrong length or silent")
+                        row["offline_frames"] = len(raw) // 4
+                        data = float_signal()
+                        command = f"--{kind}-stream"
+                    else:
+                        command = f"--{kind}-instrument-stream"
+                        data = notes()
+                    row["stream"] = check_stream(run(exe, command, path, item["index"], preset, data=data))
+                    row["passed"] = True
+                    out["passed"] = True
+                except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                    row["error"] = str(exc)
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        out["error"] = str(exc)
+    return out
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--exe", type=Path, required=True)
+    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--plugin", nargs=3, action="append", metavar=("FORMAT", "ROLE", "PATH"), required=True)
+    parser.add_argument("--require-effects-both-formats", action="store_true")
+    args = parser.parse_args()
+    exe = args.exe.resolve(strict=True)
+    if len(args.plugin) > 16:
+        parser.error("maximum 16 explicitly selected plugins")
+    results = []
+    for kind, role, path in args.plugin:
+        if kind not in ("clap", "vst3") or role not in ("effect", "instrument"):
+            parser.error("format must be clap/vst3 and role effect/instrument")
+        result = probe(exe, kind, role, Path(path))
+        results.append(result)
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+    gates = {kind: any(r["format"] == kind and r["role"] == "effect" and r["passed"]
+                       for r in results) for kind in ("clap", "vst3")}
+    report = {"platform": platform.platform(), "commit": os.getenv("GITHUB_SHA"),
+              "binary_sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
+              "package_versions": os.getenv("RGM_QUALIFICATION_PACKAGES", "not supplied"),
+              "results": results, "effect_gate": gates,
+              "physical_hardware_tested": False, "native_gui_tested": False}
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    args.report.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return 0 if not args.require_effects_both_formats or all(gates.values()) else 1
+
+if __name__ == "__main__":
+    raise SystemExit(main())

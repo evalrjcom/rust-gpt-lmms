@@ -95,3 +95,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC20 first VST3 processing milestone
 - RC19 passed all CI/release jobs. Implement experimental VST3 x64 bundle discovery, module/factory/component lifecycle and offline stereo effects using pinned generated Rust bindings; fixed latency, wet mix, worker isolation and Undo. Original native gain fixture runs on Windows and Linux CI. VST3 live rack/instruments/controller/state/editor, third-party compatibility and hardware gates remain open.
+
+## RC21 combined native rack milestone
+- Correct RC20 VST3 interface-ID type and test fixture. Combine persistent VST3 effects/instruments, live note blocks, aligned rack WAV/stem export, format-aware saved rack/relink and bounded component state restore in one candidate. Native VST3 controller/editor and state capture, external compatibility, hardware and final packaging verification remain outstanding. Keep one candidate while fixing its CI; no stable label until gates pass.

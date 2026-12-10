@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0-rc.21 — combined VST3 rack
+- Correct interface ID pointer signedness and fixture identity comparison.
+- Persistent VST3 effect and instrument workers with sample-offset events, shared latency-aligned native rack and export.
+- Saved format-aware rack and trusted relinking, bounded component state restoration.
+- Cross-platform effect, instrument, state, live and full mix fixtures.
+
+
 ## 1.0.0-rc.20 — experimental VST3 offline effect
 - Trusted VST3 binary/bundle scan and class identity validation using pinned Rust bindings.
 - Offline stereo processing, bounded fixed latency compensation, wet mix and undoable clip render.

@@ -490,7 +490,7 @@ pub unsafe fn export_channel(path:&Path,index:u32,project:&super::Project,mode:s
 /// Explicitly selected session rack; only passed to a trusted export worker,
 /// never deserialized from an ordinary project file.
 #[derive(Clone,Debug,Serialize,Deserialize)]
-pub struct RackSpec{pub path:std::path::PathBuf,pub index:u32,pub track:Option<usize>,#[serde(default)]pub instrument:bool,pub settings:Option<Settings>}
+pub struct RackSpec{pub path:std::path::PathBuf,pub index:u32,pub track:Option<usize>,#[serde(default)]pub vst3:bool,#[serde(default)]pub instrument:bool,pub settings:Option<Settings>}
 pub const MAX_INSERTS:usize=4;
 
 /// Portable project metadata. Executable paths and descriptor indices are
@@ -499,7 +499,7 @@ pub const MAX_INSERTS:usize=4;
 #[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedInsert{
-    pub track:Option<usize>,pub instrument:bool,pub name:String,
+    pub track:Option<usize>,pub instrument:bool,#[serde(default)]pub vst3:bool,pub name:String,
     pub settings:Settings,#[serde(default)]pub bypass:bool,
 }
 pub fn validate_saved_rack(rack:&[SavedInsert])->Result<(),String>{
@@ -511,7 +511,7 @@ pub fn validate_saved_rack(rack:&[SavedInsert])->Result<(),String>{
            (item.instrument&&(item.track.is_none()||item.settings.wet!=1.)){
             return Err("Invalid saved native insert".into());
         }
-        item.settings.validate()?;
+        item.settings.validate()?;if item.vst3{super::vst3_effect::validate_settings(&item.settings,item.instrument)?;}
     }Ok(())
 }
 /// Resolve stable descriptor ID, never a serialized library path or index.
@@ -524,7 +524,7 @@ pub fn resolve_saved_insert<'a>(item:&SavedInsert,descriptors:&'a[Descriptor])->
 pub fn validate_rack(rack:&[RackSpec])->Result<(),String>{
     if rack.len()>MAX_INSERTS{return Err("Maximum four native inserts".into());}
     let mut seen=std::collections::HashSet::new();
-    for x in rack{if (x.instrument&&(x.track.is_none()||x.settings.as_ref().is_some_and(|s|s.wet!=1.)))||x.track.is_some_and(|i|i>=super::TRACKS)||!seen.insert(x.track){return Err("Invalid or duplicate insert target".into());}if let Some(s)=&x.settings{s.validate()?;}}
+    for x in rack{if (x.instrument&&(x.track.is_none()||x.settings.as_ref().is_some_and(|s|s.wet!=1.)))||x.track.is_some_and(|i|i>=super::TRACKS)||!seen.insert(x.track){return Err("Invalid or duplicate insert target".into());}if let Some(s)=&x.settings{s.validate()?;}if x.vst3{super::vst3_effect::validate_settings(x.settings.as_ref().ok_or("Missing VST3 identity")?,x.instrument)?;}}
     Ok(())
 }
 // Aligned float stream used for each offline pass. Memory scales with latency,
@@ -533,7 +533,7 @@ unsafe fn aligned_stream(spec:&RackSpec,mut source:impl FnMut()->Result<Option<[
     let wet=spec.settings.as_ref().map_or(1.,|s|s.wet)as f32;
     let mut dry=std::collections::VecDeque::with_capacity(MAX_LATENCY+BLOCK*2);
     let(mut ended,mut actual,mut submitted,mut processed,mut written)=(false,0usize,0usize,0usize,0usize);
-    effect_blocks(&spec.path,spec.index,spec.settings.as_ref(),|delay,previous|{
+    let mut next=|delay:usize,previous:Option<&StreamBlock>|->Result<Option<StreamBlock>,String>{
         if let Some(block)=previous{for &frame in block{
             if processed>=delay&&processed-delay<actual{
                 let src:[f32;2]=dry.pop_front().ok_or("Rack dry alignment underflow")?;
@@ -550,7 +550,9 @@ unsafe fn aligned_stream(spec:&RackSpec,mut source:impl FnMut()->Result<Option<[
         }}}
         if ended&&real==0&&submitted>=actual+delay{return Ok(None);}
         submitted+=BLOCK;Ok(Some(block))
-    })?;
+    };
+    if spec.vst3{super::vst3_effect::blocks(&spec.path,spec.index as i32,spec.settings.as_ref().ok_or("Missing VST3 settings")?,false,false,|delay,previous|Ok(next(delay,previous)?.map(|b|(b,Vec::new()))))?;}
+    else{effect_blocks(&spec.path,spec.index,spec.settings.as_ref(),next)?;}
     if written!=actual||!dry.is_empty(){return Err("Rack output duration mismatch".into());}Ok(())
 }
 /// # Safety
@@ -692,7 +694,7 @@ unsafe fn instrument_aligned(spec:&RackSpec,engine:&mut super::LiveSequencer,tra
     engine.set_native_track(Some(track))?;
     let mut gains=std::collections::VecDeque::<[f32;2]>::with_capacity(MAX_LATENCY+BLOCK*2);
     let mut previous_keys=[0u8;128];let(mut ended,mut actual,mut submitted,mut processed,mut written)=(false,0usize,0usize,0usize,0usize);
-    instrument_blocks(&spec.path,spec.index,spec.settings.as_ref(),|delay,previous,events|{
+    let mut next=|delay:usize,previous:Option<&StreamBlock>,events:&mut Vec<clap_event_note>|->Result<bool,String>{
         if let Some(block)=previous{for &frame in block{
             if processed>=delay&&processed-delay<actual{
                 let gain=gains.pop_front().ok_or("Instrument gain alignment underflow")?;
@@ -715,7 +717,9 @@ unsafe fn instrument_aligned(spec:&RackSpec,engine:&mut super::LiveSequencer,tra
         }
         if ended&&real==0&&submitted>=actual+delay{return Ok(false);}
         submitted+=BLOCK;Ok(true)
-    })?;
+    };
+    if spec.vst3{let mut events=Vec::with_capacity(MAX_NOTE_EVENTS);super::vst3_effect::blocks(&spec.path,spec.index as i32,spec.settings.as_ref().ok_or("Missing VST3 settings")?,true,false,|delay,previous|{events.clear();if !next(delay,previous,&mut events)?{return Ok(None);}Ok(Some(([[0.;2];BLOCK],events.iter().map(|e|NoteEvent{time:e.header.time as u16,key:e.key as u8,velocity:(e.velocity*127.).round()as u8}).collect())))})?;}
+    else{instrument_blocks(&spec.path,spec.index,spec.settings.as_ref(),next)?;}
     if written!=actual||!gains.is_empty(){return Err("Instrument render duration mismatch".into());}Ok(())
 }
 

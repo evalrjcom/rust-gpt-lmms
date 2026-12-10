@@ -140,6 +140,19 @@ fn plugin_worker()->Option<Result<(),String>>{
     use rust_gpt_lmms::clap_effect;
     let args:Vec<_>=std::env::args_os().collect();
     match args.get(1).and_then(|a|a.to_str()){
+        Some("--vst3-stream")|Some("--vst3-instrument-stream")=>Some((||{
+            if args.len()!=5{return Err("Invalid VST3 stream arguments".into());}
+            let index=args[3].to_str().and_then(|x|x.parse::<i32>().ok()).ok_or("Invalid VST3 index")?;
+            let settings=clap_effect::read_json::<clap_effect::Settings>(std::path::Path::new(&args[4]))?;
+            unsafe{rust_gpt_lmms::vst3_effect::stream(std::path::Path::new(&args[2]),index,&settings,args[1]=="--vst3-instrument-stream",&mut std::io::stdin().lock(),&mut std::io::stdout().lock())}
+        })()),
+        Some("--vst3-live-fixture-test")=>Some((||{
+            if args.len()!=3{return Err("Invalid VST3 fixture arguments".into());}
+            let path=PathBuf::from(&args[2]);let d=unsafe{rust_gpt_lmms::vst3_effect::scan(&path)}?.into_iter().next().ok_or("Missing fixture class")?;
+            let settings=clap_effect::Settings{plugin_id:d.id,values:Vec::new(),wet:1.,native_state:None};
+            let c=live_insert::Config{path,index:d.index as u32,name:d.name,track:None,instrument:false,vst3:true,held:live_insert::empty_held(),settings:Some(settings),bypass:Arc::new(std::sync::atomic::AtomicBool::new(false)),failed:Arc::new(std::sync::atomic::AtomicBool::new(false))};
+            live_insert::Insert::test_fixture(&c)
+        })()),
         Some("--vst3-scan")=>Some((||{if args.len()!=4{return Err("Invalid VST3 scan arguments".into());}
             let list=unsafe{rust_gpt_lmms::vst3_effect::scan(std::path::Path::new(&args[2]))}?;
             std::fs::write(&args[3],serde_json::to_vec(&list).map_err(|e|e.to_string())?).map_err(|e|e.to_string())})()),
@@ -155,7 +168,7 @@ fn plugin_worker()->Option<Result<(),String>>{
             let path=std::path::Path::new(&args[2]);let index=args[3].to_str().and_then(|s|s.parse::<u32>().ok()).ok_or("Invalid plugin index")?;
             let params=unsafe{clap_effect::parameters(path,index)}?;let data=serde_json::to_vec(&params).map_err(|e|e.to_string())?;std::fs::write(&args[4],data).map_err(|e|e.to_string())})()),
         Some("--clap-live-fixture-test")=>Some((||{if args.len()!=3{return Err("Invalid live fixture test arguments".into());}
-            let config=live_insert::Config{path:PathBuf::from(&args[2]),index:0,name:"Test fixture".into(),track:None,instrument:false,held:live_insert::empty_held(),settings:None,bypass:Arc::new(std::sync::atomic::AtomicBool::new(false)),failed:Arc::new(std::sync::atomic::AtomicBool::new(false))};
+            let config=live_insert::Config{path:PathBuf::from(&args[2]),index:0,name:"Test fixture".into(),track:None,instrument:false,vst3:false,held:live_insert::empty_held(),settings:None,bypass:Arc::new(std::sync::atomic::AtomicBool::new(false)),failed:Arc::new(std::sync::atomic::AtomicBool::new(false))};
             live_insert::Insert::test_fixture(&config)})()),
         Some("--clap-instrument-stream")=>Some((||{if !(4..=5).contains(&args.len()){return Err("Invalid instrument stream arguments".into());}
             let path=std::path::Path::new(&args[2]);let index=args[3].to_str().and_then(|s|s.parse::<u32>().ok()).ok_or("Invalid plugin index")?;
@@ -214,15 +227,30 @@ fn run_worker_timeout(args:&[&std::ffi::OsStr],seconds:u64)->Result<(),String>{
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+fn pick_vst3()->Option<PathBuf>{
+    match dialog::choice2_default("Select a trusted VST3 library or bundle","Cancel","Binary file","Bundle folder"){
+        Some(1)=>file(false,if cfg!(target_os="linux"){"*.so"}else{"*.vst3"}),
+        Some(2)=>{let mut d=dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseDir);d.show();let p=d.filename();if p.as_os_str().is_empty(){None}else{Some(p)}},
+        _=>None
+    }
+}
+fn scan_vst3_descriptors(path:&std::path::Path)->Result<Vec<rust_gpt_lmms::clap_effect::Descriptor>,String>{
+    let tmp=tempfile::tempdir().map_err(|e|e.to_string())?;let out=tmp.path().join("scan.json");
+    run_worker(&[std::ffi::OsStr::new("--vst3-scan"),path.as_os_str(),out.as_os_str()])?;
+    let entries:Vec<rust_gpt_lmms::vst3_effect::Descriptor>=rust_gpt_lmms::clap_effect::read_json(&out)?;
+    entries.into_iter().map(|d|Ok(rust_gpt_lmms::clap_effect::Descriptor{index:u32::try_from(d.index).map_err(|_|"Invalid VST3 class index")?,id:d.id,name:d.name})).collect()
+}
 fn select_live_clap(selected:usize)->Result<Option<live_insert::Config>,String>{
     use std::ffi::OsStr;use rust_gpt_lmms::clap_effect::{self,Descriptor};
     let track=match dialog::choice2_default(&format!("Insert target: master or selected track {}?",selected+1),"Cancel","Master","Selected track"){Some(1)=>None,Some(2)=>Some(selected),_=>return Ok(None)};
     let instrument=if track.is_some(){match dialog::choice2_default("Channel native processor type","Cancel","Effect","Instrument"){Some(1)=>false,Some(2)=>true,_=>return Ok(None)}}else{false};
-    let Some(path)=file(false,"*.clap")else{return Ok(None);};let path=std::fs::canonicalize(path).map_err(|e|e.to_string())?;
-    if dialog::choice2_default("Select a trusted stereo CLAP plugin for live processing. Native code runs with your privileges; worker is not a security sandbox.","Cancel","Trust and scan","")!=Some(1){return Ok(None);}
-    let tmp=tempfile::tempdir().map_err(|e|e.to_string())?;let list=tmp.path().join("plugins.json");
-    run_worker(&[OsStr::new("--clap-scan"),path.as_os_str(),list.as_os_str()])?;
-    let plugins:Vec<Descriptor>=clap_effect::read_json(&list)?;if plugins.is_empty(){return Err("No plugin descriptors".into());}
+    let vst3=match dialog::choice2_default("Native plugin format","Cancel","CLAP","VST3"){Some(1)=>false,Some(2)=>true,_=>return Ok(None)};
+    let Some(path)=(if vst3{pick_vst3()}else{file(false,"*.clap")})else{return Ok(None);};let path=path.canonicalize().map_err(|e|e.to_string())?;
+    if dialog::choice2_default("Select a trusted native stereo plugin. Native code runs with your privileges; worker is not a security sandbox.","Cancel","Trust and scan","")!=Some(1){return Ok(None);}
+    let plugins:Vec<Descriptor>=if vst3{scan_vst3_descriptors(&path)?}else{
+        let tmp=tempfile::tempdir().map_err(|e|e.to_string())?;let list=tmp.path().join("plugins.json");
+        run_worker(&[OsStr::new("--clap-scan"),path.as_os_str(),list.as_os_str()])?;clap_effect::read_json(&list)?
+    };if plugins.is_empty(){return Err("No plugin descriptors".into());}
     let index=if plugins.len()==1{plugins[0].index}else{let names=plugins.iter().take(32).map(|p|format!("{}: {}",p.index,p.name.chars().take(50).collect::<String>())).collect::<Vec<_>>().join("\n");
         let Some(v)=dialog::input_default(&format!("Choose effect index:\n{names}"),&plugins[0].index.to_string())else{return Ok(None);};v.trim().parse::<u32>().map_err(|_|"Invalid plugin index")?};
     let d=plugins.iter().find(|p|p.index==index).ok_or("Plugin not listed")?;
@@ -236,14 +264,14 @@ fn select_live_clap(selected:usize)->Result<Option<live_insert::Config>,String>{
     if instrument{settings.wet=1.;}else{
         let Some(wet)=dialog::input_default("Effect wet mix (0–100 percent)",&format!("{:.2}",settings.wet*100.))else{return Ok(None);};
         settings.wet=wet.trim().parse::<f64>().map_err(|_|"Invalid wet mix")?/100.;
-    }settings.validate()?;
-    Ok(Some(live_insert::Config{path,index,name:d.name.clone(),track,instrument,held:live_insert::empty_held(),settings:Some(settings),bypass:Arc::new(std::sync::atomic::AtomicBool::new(false)),failed:Arc::new(std::sync::atomic::AtomicBool::new(false))}))
+    }settings.validate()?;if vst3{rust_gpt_lmms::vst3_effect::validate_settings(&settings,instrument)?;}
+    Ok(Some(live_insert::Config{path,index,name:d.name.clone(),track,instrument,vst3,held:live_insert::empty_held(),settings:Some(settings),bypass:Arc::new(std::sync::atomic::AtomicBool::new(false)),failed:Arc::new(std::sync::atomic::AtomicBool::new(false))}))
 }
 // Keep project state and generated audio temporary; install only a successful
 // worker result atomically into the user-selected destination.
 fn export_snapshot(configs:&[live_insert::Config],kind:export_job::Kind)->Vec<rust_gpt_lmms::clap_effect::RackSpec>{
     configs.iter().filter(|c|!c.bypass.load(Ordering::Acquire)&&(!matches!(kind,export_job::Kind::Stems)||c.track.is_some()))
-        .map(|c|rust_gpt_lmms::clap_effect::RackSpec{path:c.path.clone(),index:c.index,track:c.track,instrument:c.instrument,settings:c.settings.clone()}).collect()
+        .map(|c|rust_gpt_lmms::clap_effect::RackSpec{path:c.path.clone(),index:c.index,track:c.track,instrument:c.instrument,vst3:c.vst3,settings:c.settings.clone()}).collect()
 }
 fn route_native_note(configs:&[live_insert::Config],track:usize,key:u8,velocity:u8,playing:bool)->bool{
     if key>=128{return false;}
@@ -260,10 +288,10 @@ fn choose_saved_insert(rack:&[rust_gpt_lmms::clap_effect::SavedInsert],selected:
     rack.iter().position(|c|c.track==target)
 }
 fn saved_config(c:&live_insert::Config)->Result<rust_gpt_lmms::clap_effect::SavedInsert,String>{
-    Ok(rust_gpt_lmms::clap_effect::SavedInsert{track:c.track,instrument:c.instrument,name:c.name.clone(),settings:c.settings.clone().ok_or("Missing native plugin identity")?,bypass:c.bypass.load(Ordering::Acquire)})
+    Ok(rust_gpt_lmms::clap_effect::SavedInsert{track:c.track,instrument:c.instrument,vst3:c.vst3,name:c.name.clone(),settings:c.settings.clone().ok_or("Missing native plugin identity")?,bypass:c.bypass.load(Ordering::Acquire)})
 }
 fn matches_saved(c:&live_insert::Config,s:&rust_gpt_lmms::clap_effect::SavedInsert)->bool{
-    c.track==s.track&&c.instrument==s.instrument&&c.settings.as_ref()==Some(&s.settings)
+    c.track==s.track&&c.instrument==s.instrument&&c.vst3==s.vst3&&c.settings.as_ref()==Some(&s.settings)
 }
 fn missing_native(p:&Project,configs:&[live_insert::Config],stems:bool)->bool{
     p.native_rack.iter().any(|s|!s.bypass&&(!stems||s.track.is_some())&&!configs.iter().any(|c|matches_saved(c,s)))
@@ -274,14 +302,15 @@ fn reconcile_native(p:&Project,configs:&mut Vec<live_insert::Config>){
 }
 fn relink_native(item:&rust_gpt_lmms::clap_effect::SavedInsert)->Result<Option<live_insert::Config>,String>{
     use std::ffi::OsStr;use rust_gpt_lmms::clap_effect::{self,Descriptor};
-    let Some(path)=file(false,"*.clap")else{return Ok(None);};let path=std::fs::canonicalize(path).map_err(|e|e.to_string())?;
+    let Some(path)=(if item.vst3{pick_vst3()}else{file(false,"*.clap")})else{return Ok(None);};let path=path.canonicalize().map_err(|e|e.to_string())?;
     if dialog::choice2_default(&format!("Relink {} ({}). Only choose a trusted library. Native code and saved state run with your privileges; worker is not a sandbox.",item.name,item.settings.plugin_id),"Cancel","Trust and scan","")!=Some(1){return Ok(None);}
-    let tmp=tempfile::tempdir().map_err(|e|e.to_string())?;let list=tmp.path().join("plugins.json");
-    run_worker(&[OsStr::new("--clap-scan"),path.as_os_str(),list.as_os_str()])?;
-    let descriptors:Vec<Descriptor>=clap_effect::read_json(&list)?;
+    let descriptors:Vec<Descriptor>=if item.vst3{scan_vst3_descriptors(&path)?}else{
+        let tmp=tempfile::tempdir().map_err(|e|e.to_string())?;let list=tmp.path().join("plugins.json");
+        run_worker(&[OsStr::new("--clap-scan"),path.as_os_str(),list.as_os_str()])?;clap_effect::read_json(&list)?
+    };
     let d=clap_effect::resolve_saved_insert(item,&descriptors)?;
     if item.settings.native_state.is_some()&&dialog::choice2_default("Load this project's trusted native plugin state when playing or exporting?","Cancel","Authorize state","")!=Some(1){return Ok(None);}
-    Ok(Some(live_insert::Config{path,index:d.index,name:item.name.clone(),track:item.track,instrument:item.instrument,held:live_insert::empty_held(),settings:Some(item.settings.clone()),bypass:Arc::new(std::sync::atomic::AtomicBool::new(item.bypass)),failed:Arc::new(std::sync::atomic::AtomicBool::new(false))}))
+    Ok(Some(live_insert::Config{path,index:d.index,name:item.name.clone(),track:item.track,instrument:item.instrument,vst3:item.vst3,held:live_insert::empty_held(),settings:Some(item.settings.clone()),bypass:Arc::new(std::sync::atomic::AtomicBool::new(item.bypass)),failed:Arc::new(std::sync::atomic::AtomicBool::new(false))}))
 }
 fn render_clap_pattern(pattern:rust_gpt_lmms::Pattern,bpm:u16,swing:f32,bar:u8)->Result<Option<AudioClip>,String>{
     use std::ffi::OsStr;
@@ -451,6 +480,7 @@ fn plugin_editor_worker(fixture:bool)->Result<(),String>{
     if let Some(s)=result{clap_effect::save_settings(output,&s)?;}Ok(())
 }
 fn edit_native_config(c:&live_insert::Config)->Result<Option<rust_gpt_lmms::clap_effect::Settings>,String>{
+    if c.vst3{return Err("VST3 native controller/editor not implemented; use component-state preset recall".into());}
     use std::ffi::OsStr;use rust_gpt_lmms::clap_effect;
     let input=c.settings.as_ref().ok_or("Missing linked plugin settings")?;
     let tmp=tempfile::tempdir().map_err(|e|e.to_string())?;let old=tmp.path().join("old.json");let new=tmp.path().join("new.json");
@@ -501,7 +531,7 @@ fn desktop_main(){
     let mut capture:Option<(usize,usize,bool,devices::Capture,Option<Sink>)>=None;
     let mut export:Option<export_job::Job>=None;
     let mut midi_input:Option<midir::MidiInputConnection<()>>=None;
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC20");
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC21");
     win.set_color(c(BG));
     let mut viewport=fltk::group::Scroll::new(0,0,1120,768,"");
     viewport.set_type(fltk::group::ScrollType::Both);
@@ -574,12 +604,12 @@ fn desktop_main(){
             for (i,label) in ["Direct","Bus A","Bus B"].into_iter().enumerate(){let xx=x+10+i as i32*165;rect(xx,y+315,155,35,if t.fx.bus as usize==i{0x35634f}else{LINE});text(label,xx+12,y+315,145,35,TEXT);}
             text("BUS AND MASTER PROCESSING",x+555,y+42,500,28,TEXT);
             for (i,(label,v)) in [("Bus A gain",p.mixer.bus_gain[0]),("Bus B gain",p.mixer.bus_gain[1]),("Bus A comp",p.mixer.bus_compression[0]),("Bus B comp",p.mixer.bus_compression[1]),("Master comp",p.mixer.master_compression),("Reverb return",p.mixer.reverb_return)].into_iter().enumerate(){let yy=y+85+i as i32*55;text(label,x+555,yy,135,28,TEXT);rect(x+695,yy+9,370,12,LINE);rect(x+695,yy+9,(370.*v)as i32,12,GREEN);}
-            text("NATIVE CLAP RACK  •  Saved plugin IDs and settings  •  Relink trusted libraries after opening",x+10,y+430,1070,26,TEXT);
+            text("NATIVE CLAP / VST3 RACK  •  Saved plugin IDs and settings  •  Relink trusted libraries after opening",x+10,y+430,1070,26,TEXT);
             for (i,label) in ["Add / replace","Bypass / enable","Remove","Relink saved plugin","Native editor"].into_iter().enumerate(){let xx=x+10+i as i32*190;rect(xx,y+463,180,35,LINE);text(label,xx+10,y+463,170,35,TEXT);}
             text(&format!("{}/4 inserts • {} linked",p.native_rack.len(),model.live_clap.len()),x+970,y+463,115,35,TEXT);
             for (n,s) in p.native_rack.iter().enumerate(){let linked=model.live_clap.iter().find(|c|matches_saved(c,s));
                 let state=if s.bypass{"Bypassed"}else if let Some(c)=linked{if c.failed.load(Ordering::Acquire){"Dry fallback"}else{"Linked"}}else{"Needs relink"};
-                let label=format!("{} • {}{} • {:.0}% wet • {}",s.track.map_or_else(||"Master".into(),|t|format!("Track {}",t+1)),if s.instrument{"Instrument: "}else{""},s.name,s.settings.wet*100.,state);
+                let label=format!("{} • {}{} • {:.0}% wet • {}",s.track.map_or_else(||"Master".into(),|t|format!("Track {}",t+1)),if s.instrument{if s.vst3{"VST3 instrument: "}else{"CLAP instrument: "}}else if s.vst3{"VST3: "}else{"CLAP: "},s.name,s.settings.wet*100.,state);
                 text(&label,x+10+(n%2)as i32*540,y+505+(n/2)as i32*24,530,24,if linked.is_none()&&!s.bypass{BLUE}else{TEXT});}
             return;
         }
@@ -1134,7 +1164,7 @@ fn desktop_main(){
             }
             refresh(&st,&mut selected,&mut voice,&mut gain,&mut pan,&mut mute,&mut solo,&mut bpm,&mut master);
             pattern.set_value(st.p.preview as i32);page.set_value(st.page as i32);track_page.set_value(st.track_page as i32);pitch_page.set_value(st.pitch_page as i32);swing.set_value(st.p.swing as f64);metro.set_value(st.p.metronome);
-            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC20 *"}else{"Rust GPT LMMS — 1.0 RC20"});
+            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC21 *"}else{"Rust GPT LMMS — 1.0 RC21"});
             drop(st); editor.redraw();
         }
     }

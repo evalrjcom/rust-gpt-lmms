@@ -103,7 +103,7 @@ fn fixture_worker_lifecycle_and_audio(){
     let tmp=tempfile::tempdir().unwrap();let project=tmp.path().join("song.rgm");let output=tmp.path().join("rack.wav");let request=tmp.path().join("rack.json");
     let mut p=Project::demo();p.bpm=240;p.metronome=false;p.tracks[0].fx.bus=1;p.save(&project).unwrap();
     let settings=Settings{plugin_id:"org.rgm.fixture.gain".into(),values:vec![(17,0.25)],wet:0.5,native_state:None};
-    let rack:Vec<_>=[Some(0),Some(1),None].into_iter().map(|track|RackSpec{path:path.clone(),index:0,track,instrument:false,settings:Some(settings.clone())}).collect();
+    let rack:Vec<_>=[Some(0),Some(1),None].into_iter().map(|track|RackSpec{vst3:false,path:path.clone(),index:0,track,instrument:false,settings:Some(settings.clone())}).collect();
     std::fs::write(&request,serde_json::to_vec(&rack).unwrap()).unwrap();
     let app=env!("CARGO_BIN_EXE_rust-gpt-lmms");
     assert!(std::process::Command::new(app).arg("--clap-rack-export").arg(&project).arg("pattern").arg(&request).arg(&output).status().unwrap().success());
@@ -134,7 +134,7 @@ fn fixture_worker_lifecycle_and_audio(){
     let Some(path)=std::env::var_os("RGM_CLAP_FIXTURE")else{return;};let path=std::fs::canonicalize(path).unwrap();
     let tmp=tempfile::tempdir().unwrap();let project=tmp.path().join("song.rgm");let output=tmp.path().join("rack.wav");let request=tmp.path().join("rack.json");
     let mut p=Project::demo();p.bpm=240;p.metronome=false;p.tracks[0].fx.bus=1;p.save(&project).unwrap();
-    let rack=[RackSpec{path,index:1,track:Some(0),instrument:true,settings:None}];
+    let rack=[RackSpec{vst3:false,path,index:1,track:Some(0),instrument:true,settings:None}];
     std::fs::write(&request,serde_json::to_vec(&rack).unwrap()).unwrap();
     assert!(std::process::Command::new(env!("CARGO_BIN_EXE_rust-gpt-lmms")).arg("--clap-rack-export").arg(&project).arg("pattern").arg(&request).arg(&output).status().unwrap().success());
     let actual=hound::WavReader::open(&output).unwrap().samples::<i16>().collect::<Result<Vec<_>,_>>().unwrap();
@@ -153,7 +153,7 @@ fn fixture_worker_lifecycle_and_audio(){
     let tmp=tempfile::tempdir().unwrap();let project=tmp.path().join("song.rgm");let output=tmp.path().join("rack.wav");let request=tmp.path().join("rack.json");
     let mut p=Project::demo();p.bpm=240;p.metronome=false;p.save(&project).unwrap();
     let settings=Settings{plugin_id:"org.rgm.fixture.instrument".into(),values:vec![(17,0.25)],wet:1.,native_state:None};
-    let rack:Vec<_>=[0,1].into_iter().map(|track|RackSpec{path:path.clone(),index:1,track:Some(track),instrument:true,settings:Some(settings.clone())}).collect();
+    let rack:Vec<_>=[0,1].into_iter().map(|track|RackSpec{vst3:false,path:path.clone(),index:1,track:Some(track),instrument:true,settings:Some(settings.clone())}).collect();
     std::fs::write(&request,serde_json::to_vec(&rack).unwrap()).unwrap();
     let app=env!("CARGO_BIN_EXE_rust-gpt-lmms");
     assert!(std::process::Command::new(app).arg("--clap-rack-export").arg(&project).arg("pattern").arg(&request).arg(&output).status().unwrap().success());

@@ -4,11 +4,38 @@ use rust_gpt_lmms::{clap_effect::{read_pcm,write_pcm,read_json},vst3_effect::Des
     let Some(path)=std::env::var_os("RGM_VST3_FIXTURE")else{return;};let path=std::fs::canonicalize(path).unwrap();
     let tmp=tempfile::tempdir().unwrap();let scan=tmp.path().join("scan.json");let input=tmp.path().join("input.raw");let output=tmp.path().join("output.raw");let app=env!("CARGO_BIN_EXE_rust-gpt-lmms");
     assert!(std::process::Command::new(app).arg("--vst3-scan").arg(&path).arg(&scan).status().unwrap().success());
-    let list:Vec<Descriptor>=read_json(&scan).unwrap();assert_eq!(list.len(),1);let d=&list[0];assert_eq!(d.name,"RGM VST3 Gain");
+    let list:Vec<Descriptor>=read_json(&scan).unwrap();assert_eq!(list.len(),2);let d=&list[0];assert_eq!(d.name,"RGM VST3 Gain");
     let pcm:Vec<_>=(0..777).map(|i|[10000+i*4,-8000-i*4]).collect();write_pcm(&input,&pcm).unwrap();
     let run=|id:&str,wet:&str|std::process::Command::new(app).arg("--vst3-render").arg(&path).arg(d.index.to_string()).arg(id).arg(&input).arg(&output).arg(wet).status().unwrap().success();
     assert!(run(&d.id,"0.5"));let rendered=read_pcm(&output).unwrap();
     assert_eq!(rendered,pcm.iter().map(|v|[(v[0] as i32*3/4)as i16,(v[1] as i32*3/4)as i16]).collect::<Vec<_>>());
     let before=std::fs::read(&output).unwrap();assert!(!run("bad-id","1"));assert_eq!(std::fs::read(&output).unwrap(),before);
     assert!(!run(&d.id,"NaN"));assert_eq!(std::fs::read(output).unwrap(),before);
+}
+
+#[test]fn vst3_live_instrument_state_and_rack_export(){
+    use rust_gpt_lmms::{Project,Mode,LiveSequencer,clap_effect::{self,RackSpec,Settings,NoteEvent,STREAM_BLOCK}};
+    use std::{io::Read,process::{Command,Stdio}};
+    use base64::{Engine as _,engine::general_purpose::STANDARD};
+    let Some(path)=std::env::var_os("RGM_VST3_FIXTURE")else{return;};let path=std::fs::canonicalize(path).unwrap();
+    let tmp=tempfile::tempdir().unwrap();let scan=tmp.path().join("scan.json");let app=env!("CARGO_BIN_EXE_rust-gpt-lmms");
+    assert!(Command::new(app).arg("--vst3-scan").arg(&path).arg(&scan).status().unwrap().success());
+    let list:Vec<Descriptor>=read_json(&scan).unwrap();let d=&list[1];
+    assert!(Command::new(app).arg("--vst3-live-fixture-test").arg(&path).status().unwrap().success());
+    let settings=Settings{plugin_id:d.id.clone(),values:Vec::new(),wet:1.,native_state:Some(STANDARD.encode(0.25f32.to_le_bytes()))};
+    let config=tmp.path().join("settings.json");clap_effect::save_settings(&config,&settings).unwrap();
+    let mut child=Command::new(app).arg("--vst3-instrument-stream").arg(&path).arg("1").arg(&config).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input=child.stdin.take().unwrap();let mut output=child.stdout.take().unwrap();let mut hello=[0;8];output.read_exact(&mut hello).unwrap();assert_eq!(&hello[..4],b"RGM1");
+    clap_effect::write_note_block(&mut input,&[NoteEvent{time:12,key:60,velocity:127},NoteEvent{time:20,key:64,velocity:127}]).unwrap();
+    let a=clap_effect::read_block(&mut output).unwrap().unwrap();assert_eq!(a[11],[0.;2]);assert_eq!(a[12],[0.125;2]);assert_eq!(a[20],[0.25;2]);
+    clap_effect::write_note_block(&mut input,&[NoteEvent{time:3,key:60,velocity:0},NoteEvent{time:8,key:64,velocity:0}]).unwrap();let b=clap_effect::read_block(&mut output).unwrap().unwrap();assert_eq!(b[0],[0.25;2]);assert_eq!(b[3],[0.125;2]);assert_eq!(b[8..],[[0.;2];STREAM_BLOCK-8]);drop(input);assert!(child.wait().unwrap().success());
+    let project=tmp.path().join("project.rgm");let request=tmp.path().join("rack.json");let wav=tmp.path().join("rack.wav");
+    let mut p=Project::demo();p.bpm=240;p.metronome=false;p.save(&project).unwrap();
+    let rack=[RackSpec{path,index:1,track:Some(0),instrument:true,vst3:true,settings:Some(settings)}];
+    std::fs::write(&request,serde_json::to_vec(&rack).unwrap()).unwrap();
+    assert!(Command::new(app).arg("--clap-rack-export").arg(&project).arg("pattern").arg(&request).arg(&wav).status().unwrap().success());
+    let actual=hound::WavReader::open(wav).unwrap().samples::<i16>().collect::<Result<Vec<_>,_>>().unwrap();
+    let mut engine=LiveSequencer::new(p,Mode::Pattern,false).unwrap();engine.set_native_track(Some(0)).unwrap();let mut expected=Vec::new();
+    while let Some(mut frame)=engine.next_mix_frame(){let amp=(engine.native_notes_for(0).iter().map(|v|*v as f32/127.).sum::<f32>()*0.125).min(1.);frame.channels[0]=frame.channel_gain[0].map(|g|g*amp);expected.extend(engine.finish_mix(frame).map(|v|(v.clamp(-1.,1.)*i16::MAX as f32).round()as i16));}
+    assert_eq!(actual.len(),expected.len());assert!(actual.iter().zip(expected).all(|(a,b)|(*a as i32-b as i32).abs()<=1));
 }

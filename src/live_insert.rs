@@ -9,7 +9,7 @@ use clap_effect::{NoteEvent,MAX_NOTE_EVENTS};
 type Request=(u64,StreamBlock,[NoteEvent;MAX_NOTE_EVENTS],usize);
 const SILENCE:StreamBlock=[[0.;2];N];
 #[derive(Clone)]
-pub struct Config{pub path:std::path::PathBuf,pub index:u32,pub name:String,pub track:Option<usize>,pub instrument:bool,pub held:Arc<[std::sync::atomic::AtomicU8;128]>,pub settings:Option<clap_effect::Settings>,pub bypass:Arc<AtomicBool>,pub failed:Arc<AtomicBool>}
+pub struct Config{pub path:std::path::PathBuf,pub index:u32,pub name:String,pub track:Option<usize>,pub instrument:bool,pub vst3:bool,pub held:Arc<[std::sync::atomic::AtomicU8;128]>,pub settings:Option<clap_effect::Settings>,pub bypass:Arc<AtomicBool>,pub failed:Arc<AtomicBool>}
 pub struct Insert{
     tx:SyncSender<Request>,rx:Receiver<Packet>,stop:Arc<AtomicBool>,failed:Arc<AtomicBool>,bypass:Arc<AtomicBool>,
     dry:Box<[StreamBlock;BLOCKS]>,delay:Vec<[f32;2]>,delay_pos:usize,latency:usize,
@@ -19,7 +19,7 @@ impl Insert{
     pub fn start(config:&Config)->Result<Self,String>{
         config.failed.store(false,Ordering::Release);
         let mut command=Command::new(std::env::current_exe().map_err(|e|e.to_string())?);
-        command.arg(if config.instrument{"--clap-instrument-stream"}else{"--clap-stream"}).arg(&config.path).arg(config.index.to_string());
+        command.arg(match(config.vst3,config.instrument){(true,true)=>"--vst3-instrument-stream",(true,false)=>"--vst3-stream",(false,true)=>"--clap-instrument-stream",_=>"--clap-stream"}).arg(&config.path).arg(config.index.to_string());
         let instrument=config.instrument;
         let settings_dir=if let Some(s)=config.settings.as_ref(){let d=tempfile::tempdir().map_err(|e|e.to_string())?;let p=d.path().join("settings.json");clap_effect::save_settings(&p,s)?;command.arg(p);Some(d)}else{None};
         let mut child=command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e|e.to_string())?;
@@ -77,7 +77,7 @@ impl Insert{
         let mut insert=Self::start(config)?;
         // Pace the test so the protocol actually has time to complete on
         // loaded CI runners. This is a functional test, not a latency benchmark.
-        if insert.latency!=7{return Err("Expected delayed gain fixture".into());}
+        if insert.latency!=if config.vst3{5}else{7}{return Err("Expected delayed gain fixture".into());}
         let latency=insert.tail_frames();
         for n in 0..latency+N*2{
             if n%N==0&&n>0{std::thread::sleep(Duration::from_millis(15));}

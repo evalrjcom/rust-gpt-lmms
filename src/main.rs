@@ -256,7 +256,7 @@ fn main() {
             return true;
         }
         if e==Event::Drag {return drag.is_some();}
-        if e==Event::Release {
+        if e==Event::Released {
             if let Some((kind,a,b))=drag.take() {
                 if kind==0 && (56..256).contains(&y) && (780..1084).contains(&x) && ((y-56)/25) as usize==a {
                     let to=((x-780)/38) as usize;

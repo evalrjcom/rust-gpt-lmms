@@ -66,6 +66,7 @@ pub struct Track {
     #[serde(default)] pub gain_auto: [Option<f32>; BARS],
     #[serde(default)] pub pan_auto: [Option<f32>; BARS],
     #[serde(default)] pub audio: Option<media::AudioClip>,
+    #[serde(default)] pub audio_extra:[Option<media::AudioClip>;media::AUDIO_SLOTS-1],
     #[serde(default)] pub synth: media::SynthSettings,
     pub gain: f32,
     pub pan: f32,
@@ -75,8 +76,12 @@ pub struct Track {
 impl Track {
     fn new(voice: Voice) -> Self {
         Self { voice, steps: [false; STEPS], notes: [[false; STEPS]; PITCHES],
-            bars: [false; BARS], extra: std::array::from_fn(|_| Pattern::default()), lengths: [[0; STEPS]; PITCHES], velocities: [[0; STEPS]; PITCHES], clip_patterns: [0; BARS], gain_auto:[None;BARS],pan_auto:[None;BARS], audio: None, synth: Default::default(), gain: 0.55, pan: 0.0, mute: false, solo: false }
+            bars: [false; BARS], extra: std::array::from_fn(|_| Pattern::default()), lengths: [[0; STEPS]; PITCHES], velocities: [[0; STEPS]; PITCHES], clip_patterns: [0; BARS], gain_auto:[None;BARS],pan_auto:[None;BARS], audio: None,audio_extra:std::array::from_fn(|_|None), synth: Default::default(), gain: 0.55, pan: 0.0, mute: false, solo: false }
     }
+    pub fn clip(&self,slot:usize)->Option<&media::AudioClip>{if slot==0{self.audio.as_ref()}else{self.audio_extra.get(slot-1).and_then(|x|x.as_ref())}}
+    pub fn clip_mut(&mut self,slot:usize)->Option<&mut media::AudioClip>{if slot==0{self.audio.as_mut()}else{self.audio_extra.get_mut(slot-1).and_then(|x|x.as_mut())}}
+    pub fn set_clip(&mut self,slot:usize,a:Option<media::AudioClip>){if slot==0{self.audio=a;}else if let Some(x)=self.audio_extra.get_mut(slot-1){*x=a;}}
+    pub fn clips(&self)->impl Iterator<Item=(usize,&media::AudioClip)>{(0..media::AUDIO_SLOTS).filter_map(move|i|self.clip(i).map(|a|(i,a)))}
     pub fn pattern(&self, slot: usize) -> Pattern {
         if slot == 0 { Pattern { steps: self.steps, notes: self.notes, lengths: self.lengths, velocities: self.velocities } }
         else { self.extra[slot - 1].clone() }
@@ -145,7 +150,7 @@ impl Project {
         for t in &self.tracks {
             t.synth.validate()?;
             if t.gain_auto.iter().flatten().any(|v|!v.is_finite()||!(0.0..=1.0).contains(v))||t.pan_auto.iter().flatten().any(|v|!v.is_finite()||!(-1.0..=1.0).contains(v)){return Err("Invalid automation point".into());}
-            if let Some(a) = &t.audio { a.validate()?; }
+            for (_,a) in t.clips(){a.validate()?;}
             if t.clip_patterns.iter().any(|&v| v as usize >= PATTERNS)
                 || !t.pattern(0).validate() || t.extra.iter().any(|p| !p.validate()) {
                 return Err("Invalid clip, note length or velocity".into());
@@ -155,6 +160,7 @@ impl Project {
                 return Err("Invalid mixer values".into());
             }
         }
+        if self.tracks.iter().flat_map(|t|t.clips()).map(|(_,a)|a.stored_frames()).sum::<usize>()>media::MAX_AUDIO_FRAMES*TRACKS{return Err("Project audio pool exceeds 240 seconds of stereo PCM".into());}
         Ok(())
     }
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -179,7 +185,7 @@ impl Project {
     pub fn song_bars(&self) -> usize {
         {
             let midi = (0..BARS).rfind(|&b| self.tracks.iter().any(|t| t.bars[b])).map_or(1, |b| b + 1);
-            let audio = self.tracks.iter().filter_map(|t| t.audio.as_ref()).filter(|a| !a.sampler).map(|a| a.start_bar as usize + ((a.frames() as f64 / RATE as f64) / (240.0 / self.bpm as f64)).ceil() as usize).max().unwrap_or(1);
+            let audio = self.tracks.iter().flat_map(|t|t.clips().map(|(_,a)|a)).filter(|a| !a.sampler).map(|a| a.start_bar as usize + ((a.frames() as f64 / RATE as f64) / (240.0 / self.bpm as f64)).ceil() as usize).max().unwrap_or(1);
             midi.max(audio).min(BARS)
         }
     }
@@ -293,6 +299,7 @@ struct ActiveVoice {
     track: usize, voice: Voice, pitch: u8, age: usize, length: usize,
     gate: f32, seed: u32, velocity: f32, synth: media::SynthSettings,
 }
+struct ActiveClip{track:usize,slot:usize,pitch:u8,pos:f64,speed:f64,velocity:f32,clip:media::AudioClip}
 pub struct LiveSequencer {
     project: Project,
     mode: Mode,
@@ -306,8 +313,7 @@ pub struct LiveSequencer {
     mix: [(f32, f32); TRACKS],
     session: [u8; TRACKS],
     peaks: [f32; TRACKS],
-    audio_pos: [Option<usize>; TRACKS],
-    audio_latched: [Option<media::AudioClip>; TRACKS],
+    audio_voices:Vec<ActiveClip>,
     filters: [[f32; 2]; TRACKS],
     delay: Vec<[f32; 2]>,
     delay_pos: usize,
@@ -319,7 +325,7 @@ impl LiveSequencer {
         project.validate()?;
         let mut s = Self { project, mode, looping, next_step: 0, playing_step: None,
             remaining: 0, boundary: 0.0, frame: 0, voices: Vec::with_capacity(TRACKS * PITCHES * 6),
-            mix: [(0.0, 0.0); TRACKS], session: [0; TRACKS], peaks: [0.0; TRACKS], audio_pos: [None; TRACKS], audio_latched: std::array::from_fn(|_| None), filters: [[0.0; 2]; TRACKS], delay: vec![[0.0;2]; (RATE as usize * 3 / 10) * TRACKS], delay_pos: 0,click_age:usize::MAX,click_accent:false };
+            mix: [(0.0, 0.0); TRACKS], session: [0; TRACKS], peaks: [0.0; TRACKS], audio_voices:Vec::with_capacity(128), filters: [[0.0; 2]; TRACKS], delay: vec![[0.0;2]; (RATE as usize * 3 / 10) * TRACKS], delay_pos: 0,click_age:usize::MAX,click_accent:false };
         s.refresh_mix();
         Ok(s)
     }
@@ -363,8 +369,12 @@ impl LiveSequencer {
         if step == 0 && matches!(self.mode, Mode::Session) { self.session = self.project.session; }
         for (i, t) in self.project.tracks.iter().enumerate() {
             if step == 0 && matches!(self.mode, Mode::Song) {
-                if bar == 0 { self.audio_pos[i] = None; self.audio_latched[i] = None; }
-                if let Some(a) = &t.audio { if !a.sampler && a.start_bar as usize == bar { self.audio_pos[i] = Some(0); self.audio_latched[i] = Some(a.clone()); } }
+                if bar==0{self.audio_voices.retain(|v|v.track!=i||v.clip.sampler);}
+                for (slot,a) in t.clips().filter(|(_,a)|!a.sampler&&a.start_bar as usize==bar){
+                    self.audio_voices.retain(|v|v.track!=i||v.slot!=slot);
+                    if self.audio_voices.len()==self.audio_voices.capacity(){self.audio_voices.remove(0);}
+                    self.audio_voices.push(ActiveClip{track:i,slot,pitch:LOW_NOTE,pos:0.,speed:1.,velocity:1.,clip:a.clone()});
+                }
             }
             let slot = match self.mode {
                 Mode::Pattern => self.project.preview as usize,
@@ -372,10 +382,14 @@ impl LiveSequencer {
                 Mode::Session => { if self.session[i] == 0 { continue; } self.session[i] as usize - 1 }
             };
             let pattern = t.pattern(slot);
-            if let Some(a) = &t.audio { if a.sampler && (pattern.steps[step] || pattern.notes.iter().any(|row| row[step])) { self.audio_pos[i] = Some(0); self.audio_latched[i] = Some(a.clone()); } }
+            let has_sampler=t.clips().any(|(_,a)|a.sampler);
             for row in 0..PITCHES {
                 let triggered = (row == 0 && pattern.steps[step]) || (!t.voice.drum() && pattern.notes[row][step]);
-                if triggered && !t.audio.as_ref().is_some_and(|a| a.sampler) {
+                if triggered && has_sampler {
+                    let pitch=LOW_NOTE+row as u8;let vel=pattern.velocities[row][step];let velocity=if vel==0{1.}else{vel as f32/127.};
+                    for (slot,a) in t.clips().filter(|(_,a)|a.sampler){self.audio_voices.retain(|v|v.track!=i||v.slot!=slot||v.pitch!=pitch);if self.audio_voices.len()==self.audio_voices.capacity(){self.audio_voices.remove(0);}self.audio_voices.push(ActiveClip{track:i,slot,pitch,pos:0.,speed:2.0_f64.powf(row as f64/12.),velocity,clip:a.clone()});}
+                }
+                if triggered && !has_sampler {
                     let pitch = LOW_NOTE + row as u8;
                     let length_steps = pattern.lengths[row][step].max(1).min((STEPS - step) as u8);
                     let gate = (sp / RATE as f64 * (length_steps as f64 - 0.15)) as f32;
@@ -401,12 +415,9 @@ impl LiveSequencer {
             v.age += 1;
         }
         self.voices.retain(|v| v.age < v.length);
+        for v in &mut self.audio_voices{if let Some(x)=v.clip.sample_at(v.pos){channels[v.track][0]+=x[0]*v.velocity;channels[v.track][1]+=x[1]*v.velocity;}v.pos+=v.speed;}
+        self.audio_voices.retain(|v|v.pos<v.clip.frames()as f64);
         for i in 0..TRACKS {
-            if let (Some(pos), Some(clip)) = (self.audio_pos[i], self.audio_latched[i].as_ref()) {
-                if let Some(v) = clip.sample(pos) {
-                    channels[i][0] += v[0]; channels[i][1] += v[1]; self.audio_pos[i] = Some(pos + 1);
-                } else { self.audio_pos[i] = None; }
-            }
             let settings = self.project.tracks[i].synth;
             let (l, r) = self.mix[i];
             let d = self.delay_pos * TRACKS + i;
@@ -554,4 +565,8 @@ mod arrangement_tests{
     #[test]fn automation_points(){let mut a=[None;BARS];a[1]=Some(0.2);a[3]=Some(0.8);assert_eq!(automation(&a,0.5,0.9),0.9);assert!((automation(&a,2.,0.)-0.5).abs()<1e-6);assert_eq!(automation(&a,31.,0.),0.8);}
     #[test]fn swing_preserves_duration(){let mut p=Project::default();p.swing=0.4;assert_eq!(render(&p,Mode::Pattern).unwrap().len(),RATE as usize*4);p.tracks[0].bars[31]=true;assert_eq!(p.song_bars(),32);}
     #[test]fn metronome_not_exported(){let mut p=Project::default();p.metronome=true;let x=render(&p,Mode::Pattern).unwrap();assert!(x.iter().all(|&v|v==0.));let mut e=LiveSequencer::new(p,Mode::Pattern,false).unwrap();assert!((0..100).any(|_|e.next_frame().unwrap()[0].abs()>0.01));}
+}
+
+#[cfg(test)]mod multi_audio_tests{use super::*;
+#[test]fn multiple_clips_and_song_length(){let mut p=Project::default();let a=media::AudioClip::from_pcm("one".into(),vec![[10000,10000];1000],1).unwrap();let b=media::AudioClip::from_pcm("two".into(),vec![[10000,10000];1000],2).unwrap();p.tracks[0].set_clip(0,Some(a));p.tracks[0].set_clip(1,Some(b));assert_eq!(p.song_bars(),3);let x=render(&p,Mode::Song).unwrap();assert!(x[RATE as usize*4+500..RATE as usize*4+1000].iter().any(|v|v.abs()>0.01));assert!(x[RATE as usize*8+500..RATE as usize*8+1000].iter().any(|v|v.abs()>0.01));}
 }

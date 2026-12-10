@@ -14,6 +14,9 @@
 ## 0.6 implemented
 - 32-bar paged arrangement, gain/pan automation, swing, metronome, note-edge resize and drag preview.
 
+## 0.7 implemented
+- Multi-clip waveform arrangement, four audio slots per channel, pitched sampler layers and offline WSOLA stretching.
+
 ## Next
 - Expandable tracks/timeline, multi-bar patterns, cross-track clip movement and copy, snap/zoom and selection.
 - REAPER-inspired WAV clips, recording, non-destructive trim/fades, take lanes and stem export.

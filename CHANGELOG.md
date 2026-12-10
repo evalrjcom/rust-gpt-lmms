@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0 — multiclip audio and offline warp
+- Four independent audio slots per channel, layered waveforms, overlapping arrangement playback.
+- Pitch-shifted polyphonic sample triggering.
+- Non-destructive WSOLA offline stretch and reset, bounded audio pool and edit validation.
+- Three new regression tests for multiple clips, warp duration and approximate pitch preservation.
+
+
 ## 0.6.0 — expanded arrangement and automation
 - 32-bar paged timeline, backward-compatible eight-bar project loading.
 - Gain and pan automation with interpolated bar keyframes, swing and metronome.

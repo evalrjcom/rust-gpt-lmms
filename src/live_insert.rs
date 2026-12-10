@@ -5,24 +5,27 @@ use std::{io::Read,process::{Command,Stdio},sync::{Arc,atomic::{AtomicBool,Order
 use rust_gpt_lmms::clap_effect::{self,StreamBlock,STREAM_BLOCK as N};
 const BLOCKS:usize=8;
 type Packet=(u64,StreamBlock);
+use clap_effect::{NoteEvent,MAX_NOTE_EVENTS};
+type Request=(u64,StreamBlock,[NoteEvent;MAX_NOTE_EVENTS],usize);
 const SILENCE:StreamBlock=[[0.;2];N];
 #[derive(Clone)]
-pub struct Config{pub path:std::path::PathBuf,pub index:u32,pub name:String,pub track:Option<usize>,pub settings:Option<clap_effect::Settings>,pub bypass:Arc<AtomicBool>,pub failed:Arc<AtomicBool>}
+pub struct Config{pub path:std::path::PathBuf,pub index:u32,pub name:String,pub track:Option<usize>,pub instrument:bool,pub settings:Option<clap_effect::Settings>,pub bypass:Arc<AtomicBool>,pub failed:Arc<AtomicBool>}
 pub struct Insert{
-    tx:SyncSender<Packet>,rx:Receiver<Packet>,stop:Arc<AtomicBool>,failed:Arc<AtomicBool>,bypass:Arc<AtomicBool>,
+    tx:SyncSender<Request>,rx:Receiver<Packet>,stop:Arc<AtomicBool>,failed:Arc<AtomicBool>,bypass:Arc<AtomicBool>,
     dry:Box<[StreamBlock;BLOCKS]>,delay:Vec<[f32;2]>,delay_pos:usize,latency:usize,
-    input:StreamBlock,wet:StreamBlock,output:StreamBlock,wet_mix:f32,pending:Option<Packet>,seq:u64,at:usize
+    input:StreamBlock,wet:StreamBlock,output:StreamBlock,wet_mix:f32,instrument:bool,note_state:[u8;128],note_events:Vec<NoteEvent>,pending:Option<Packet>,seq:u64,at:usize
 }
 impl Insert{
     pub fn start(config:&Config)->Result<Self,String>{
         config.failed.store(false,Ordering::Release);
         let mut command=Command::new(std::env::current_exe().map_err(|e|e.to_string())?);
-        command.arg("--clap-stream").arg(&config.path).arg(config.index.to_string());
-        let settings_dir=if let Some(s)=&config.settings{let d=tempfile::tempdir().map_err(|e|e.to_string())?;let p=d.path().join("settings.json");clap_effect::save_settings(&p,s)?;command.arg(p);Some(d)}else{None};
+        command.arg(if config.instrument{"--clap-instrument-stream"}else{"--clap-stream"}).arg(&config.path).arg(config.index.to_string());
+        let instrument=config.instrument;
+        let settings_dir=if let Some(s)=config.settings.as_ref().filter(|_|!instrument){let d=tempfile::tempdir().map_err(|e|e.to_string())?;let p=d.path().join("settings.json");clap_effect::save_settings(&p,s)?;command.arg(p);Some(d)}else{None};
         let mut child=command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e|e.to_string())?;
         let mut input=child.stdin.take().ok_or("No worker stdin")?;
         let mut output=child.stdout.take().ok_or("No worker stdout")?;
-        let(tx,requests)=mpsc::sync_channel::<Packet>(BLOCKS*2);
+        let(tx,requests)=mpsc::sync_channel::<Request>(BLOCKS*2);
         let(responses,rx)=mpsc::sync_channel::<Packet>(BLOCKS*2);
         let(ready,wait)=mpsc::sync_channel::<Result<usize,String>>(1);
         let stop=Arc::new(AtomicBool::new(false));let busy=Arc::new(AtomicBool::new(true));
@@ -36,8 +39,8 @@ impl Insert{
                 io_busy.store(false,Ordering::Release);let _=ready.try_send(Ok(latency));
                 while !io_stop.load(Ordering::Acquire){
                     match requests.recv_timeout(Duration::from_millis(50)){
-                        Ok((id,block))=>{io_busy.store(true,Ordering::Release);
-                            clap_effect::write_block(&mut input,&block).map_err(|e|e.to_string())?;
+                        Ok((id,block,notes,count))=>{io_busy.store(true,Ordering::Release);
+                            if instrument{clap_effect::write_note_block(&mut input,&notes[..count])}else{clap_effect::write_block(&mut input,&block)}.map_err(|e|e.to_string())?;
                             let wet=clap_effect::read_block(&mut output).map_err(|e|e.to_string())?.ok_or("Worker closed")?;
                             io_busy.store(false,Ordering::Release);
                             responses.try_send((id,wet)).map_err(|_|"Worker response queue full")?;
@@ -64,10 +67,10 @@ impl Insert{
             supervisor_stop.store(true,Ordering::Release);let _=child.kill();let _=child.wait();let _=io.join();
         });
         let latency=match wait.recv_timeout(Duration::from_secs(6)){Ok(Ok(n))=>n,Ok(Err(e))=>{stop.store(true,Ordering::Release);return Err(e);},Err(_)=>{stop.store(true,Ordering::Release);return Err("CLAP worker initialization timed out".into());}};
-        let mut insert=Self::new(tx,rx,stop,config.failed.clone(),config.bypass.clone(),latency);insert.wet_mix=config.settings.as_ref().map_or(1.,|s|s.wet)as f32;Ok(insert)
+        let mut insert=Self::new(tx,rx,stop,config.failed.clone(),config.bypass.clone(),latency);insert.wet_mix=config.settings.as_ref().map_or(1.,|s|s.wet)as f32;insert.instrument=config.instrument;Ok(insert)
     }
-    fn new(tx:SyncSender<Packet>,rx:Receiver<Packet>,stop:Arc<AtomicBool>,failed:Arc<AtomicBool>,bypass:Arc<AtomicBool>,latency:usize)->Self{
-        Self{tx,rx,stop,failed,bypass,dry:Box::new([SILENCE;BLOCKS]),delay:vec![[0.;2];latency],delay_pos:0,latency,input:SILENCE,wet:SILENCE,output:SILENCE,wet_mix:1.,pending:None,seq:0,at:0}
+    fn new(tx:SyncSender<Request>,rx:Receiver<Packet>,stop:Arc<AtomicBool>,failed:Arc<AtomicBool>,bypass:Arc<AtomicBool>,latency:usize)->Self{
+        Self{tx,rx,stop,failed,bypass,dry:Box::new([SILENCE;BLOCKS]),delay:vec![[0.;2];latency],delay_pos:0,latency,input:SILENCE,wet:SILENCE,output:SILENCE,wet_mix:1.,instrument:false,note_state:[0;128],note_events:Vec::with_capacity(MAX_NOTE_EVENTS),pending:None,seq:0,at:0}
     }
     pub fn tail_frames(&self)->usize{BLOCKS*N+self.latency}
     pub fn test_fixture(config:&Config)->Result<(),String>{
@@ -100,14 +103,21 @@ impl Insert{
             self.wet=packet.1;return;
         }
     }
-    pub fn frame(&mut self,x:[f32;2])->[f32;2]{
+    pub fn frame(&mut self,x:[f32;2])->[f32;2]{self.frame_notes(x,None,[1.;2])}
+    pub fn frame_notes(&mut self,x:[f32;2],notes:Option<&[u8;128]>,gain:[f32;2])->[f32;2]{
+        if self.instrument&&!self.failed.load(Ordering::Acquire){if let Some(notes)=notes{for (key,&v)in notes.iter().enumerate(){let old=self.note_state[key];if v!=old{
+            if self.note_events.len()+2>MAX_NOTE_EVENTS{self.failed.store(true,Ordering::Release);break;}
+            if old!=0{self.note_events.push(NoteEvent{time:self.at as u16,key:key as u8,velocity:0});}
+            if v!=0{self.note_events.push(NoteEvent{time:self.at as u16,key:key as u8,velocity:v});}self.note_state[key]=v;
+        }}}}
         if self.at==0{self.pick_block();}
-        let y=if self.bypass.load(Ordering::Relaxed)||self.failed.load(Ordering::Acquire){self.output[self.at]}else{std::array::from_fn(|ch|self.wet[self.at][ch]*self.wet_mix+self.output[self.at][ch]*(1.-self.wet_mix))};
+        let y=if self.bypass.load(Ordering::Relaxed)||self.failed.load(Ordering::Acquire){self.output[self.at]}else{std::array::from_fn(|ch|self.wet[self.at][ch]*gain[ch]*self.wet_mix+self.output[self.at][ch]*(1.-self.wet_mix))};
         let delayed=if self.delay.is_empty(){x}else{let v=self.delay[self.delay_pos];self.delay[self.delay_pos]=x;self.delay_pos=(self.delay_pos+1)%self.delay.len();v};
         self.dry[(self.seq%BLOCKS as u64)as usize][self.at]=delayed;self.input[self.at]=x;
         self.at+=1;
         if self.at==N{
-            if !self.failed.load(Ordering::Acquire)&&self.tx.try_send((self.seq,self.input)).is_err(){self.failed.store(true,Ordering::Release);}
+            let mut notes=[NoteEvent::default();MAX_NOTE_EVENTS];let count=self.note_events.len();notes[..count].copy_from_slice(&self.note_events);self.note_events.clear();
+            if !self.failed.load(Ordering::Acquire)&&self.tx.try_send((self.seq,self.input,notes,count)).is_err(){self.failed.store(true,Ordering::Release);}
             self.seq=self.seq.wrapping_add(1);self.at=0;
         }y
     }
@@ -117,7 +127,7 @@ impl Drop for Insert{fn drop(&mut self){self.stop.store(true,Ordering::Release);
 #[test]fn bypass_and_deadline_keep_dry_aligned(){
     let(tx,req)=mpsc::sync_channel(BLOCKS*2);let(res,rx)=mpsc::sync_channel(BLOCKS*2);let failed=Arc::new(AtomicBool::new(false));let bypass=Arc::new(AtomicBool::new(false));
     let mut x=Insert::new(tx,rx,Arc::new(AtomicBool::new(false)),failed.clone(),bypass.clone(),0);
-    for b in 0..BLOCKS{for _ in 0..N{assert_eq!(x.frame([0.5,0.25]),[0.;2]);}let(id,data)=req.try_recv().unwrap();assert_eq!(id,b as u64);res.try_send((id,data.map(|s|[s[0]*0.5,s[1]*0.5]))).unwrap();}
+    for b in 0..BLOCKS{for _ in 0..N{assert_eq!(x.frame([0.5,0.25]),[0.;2]);}let(id,data,_,_)=req.try_recv().unwrap();assert_eq!(id,b as u64);res.try_send((id,data.map(|s|[s[0]*0.5,s[1]*0.5]))).unwrap();}
     for _ in 0..N{assert_eq!(x.frame([0.5,0.25]),[0.25,0.125]);}
     bypass.store(true,Ordering::Relaxed);for _ in 0..N{assert_eq!(x.frame([0.5,0.25]),[0.5,0.25]);}
     bypass.store(false,Ordering::Relaxed);
@@ -132,14 +142,14 @@ impl Drop for Insert{fn drop(&mut self){self.stop.store(true,Ordering::Release);
 
 /// The entire post-fader mix frame is delayed, including routing and automation
 /// metadata. Replace just the selected channel with the worker's aligned output.
-pub struct ChannelInsert{track:usize,insert:Insert,extra:Vec<[f32;2]>,pos:usize}
+pub struct ChannelInsert{track:usize,insert:Insert,extra:Vec<[f32;2]>,pos:usize,gains:Vec<[f32;2]>,gain_pos:usize}
 pub struct ChannelRack{inserts:Vec<ChannelInsert>,frames:Vec<rust_gpt_lmms::MixFrame>,pos:usize}
 impl ChannelRack{
     pub fn start(configs:&[Config])->Result<Option<Self>,String>{
         let mut inserts=Vec::new();
         for c in configs.iter().filter(|c|c.track.is_some()){
             let track=c.track.unwrap();if track>=rust_gpt_lmms::TRACKS||inserts.iter().any(|x:&ChannelInsert|x.track==track){return Err("Invalid channel insert target".into());}
-            inserts.push(ChannelInsert{track,insert:Insert::start(c)?,extra:Vec::new(),pos:0});
+            let insert=Insert::start(c)?;let gains=if c.instrument{vec![[0.;2];insert.tail_frames()]}else{Vec::new()};inserts.push(ChannelInsert{track,insert,extra:Vec::new(),pos:0,gains,gain_pos:0});
         }
         if inserts.is_empty(){return Ok(None);}
         let max=inserts.iter().map(|i|i.insert.tail_frames()).max().unwrap();
@@ -147,10 +157,10 @@ impl ChannelRack{
         Ok(Some(Self{inserts,frames:vec![rust_gpt_lmms::MixFrame::silence();max],pos:0}))
     }
     pub fn tail_frames(&self)->usize{self.frames.len()}
-    pub fn frame(&mut self,frame:rust_gpt_lmms::MixFrame)->rust_gpt_lmms::MixFrame{
+    pub fn frame(&mut self,frame:rust_gpt_lmms::MixFrame,notes:&[u8;128])->rust_gpt_lmms::MixFrame{
         let mut delayed=std::mem::replace(&mut self.frames[self.pos],frame);
         self.pos=(self.pos+1)%self.frames.len();
-        for i in &mut self.inserts{let mut wet=i.insert.frame(frame.channels[i.track]);
+        for i in &mut self.inserts{let gain=if i.gains.is_empty(){[1.;2]}else{let x=std::mem::replace(&mut i.gains[i.gain_pos],frame.channel_gain[i.track]);i.gain_pos=(i.gain_pos+1)%i.gains.len();x};let mut wet=i.insert.frame_notes(frame.channels[i.track],Some(notes),gain);
             if !i.extra.is_empty(){wet=std::mem::replace(&mut i.extra[i.pos],wet);i.pos=(i.pos+1)%i.extra.len();}
             delayed.channels[i.track]=wet;
         }delayed

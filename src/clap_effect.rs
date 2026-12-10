@@ -568,3 +568,58 @@ pub fn read_rack(path:&Path)->Result<Vec<RackSpec>,String>{use std::io::Read;let
     if data.len()>8*1024*1024{return Err("Rack request too large".into());}
     let rack:Vec<RackSpec>=serde_json::from_slice(&data).map_err(|e|e.to_string())?;validate_rack(&rack)?;Ok(rack)
 }
+
+/// Live note protocol: sorted sample offsets, MIDI key, velocity (0 = off).
+/// Fixed-size packet storage bounds callback work and memory.
+pub const MAX_NOTE_EVENTS:usize=512;
+#[derive(Clone,Copy,Debug,Default)]
+pub struct NoteEvent{pub time:u16,pub key:u8,pub velocity:u8}
+pub fn write_note_block(w:&mut impl std::io::Write,events:&[NoteEvent])->std::io::Result<()>{
+    if events.len()>MAX_NOTE_EVENTS{return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"Too many note events"));}
+    w.write_all(&(events.len()as u16).to_le_bytes())?;
+    let mut bytes=[0u8;MAX_NOTE_EVENTS*4];
+    for (i,e) in events.iter().enumerate(){bytes[i*4..i*4+2].copy_from_slice(&e.time.to_le_bytes());bytes[i*4+2]=e.key;bytes[i*4+3]=e.velocity;}
+    w.write_all(&bytes[..events.len()*4])?;w.flush()
+}
+pub fn read_note_block(r:&mut impl std::io::Read,events:&mut Vec<clap_event_note>)->Result<bool,String>{
+    let mut header=[0;2];if r.read(&mut header[..1]).map_err(|e|e.to_string())?==0{return Ok(false);}
+    r.read_exact(&mut header[1..]).map_err(|e|e.to_string())?;
+    let n=u16::from_le_bytes(header)as usize;if n>MAX_NOTE_EVENTS{return Err("Too many note events".into());}
+    let mut bytes=[0u8;MAX_NOTE_EVENTS*4];r.read_exact(&mut bytes[..n*4]).map_err(|e|e.to_string())?;
+    events.clear();let mut previous=0u16;
+    for x in bytes[..n*4].chunks_exact(4){let time=u16::from_le_bytes([x[0],x[1]]);let key=x[2];let velocity=x[3];
+        if time<previous||time as usize>=BLOCK||key>127||velocity>127{return Err("Invalid live note event".into());}previous=time;
+        events.push(clap_event_note{header:clap_event_header{size:std::mem::size_of::<clap_event_note>()as u32,time:time as u32,space_id:CLAP_CORE_EVENT_SPACE_ID,type_:if velocity==0{CLAP_EVENT_NOTE_OFF}else{CLAP_EVENT_NOTE_ON},flags:0},note_id:key as i32,port_index:0,channel:0,key:key as i16,velocity:velocity as f64/127.});
+    }Ok(true)
+}
+/// # Safety
+/// Trusted native worker only; persistent stereo instrument, default state.
+pub unsafe fn stream_instrument(path:&Path,index:u32,reader:&mut impl std::io::Read,writer:&mut impl std::io::Write)->Result<(),String>{
+    let entry=Entry::open(path)?;let factory=entry.factory()?;
+    let d=list(factory)?.into_iter().find(|d|d.index==index).ok_or("Plugin index unavailable")?;
+    let mut requests=Requests{restart:AtomicBool::new(false),callback:AtomicBool::new(false)};
+    let host=host_for(&mut requests);let mut instance=instance_for(factory,&host,&d.id)?;
+    let p=instance.raw;let raw=&*p;validate_instrument(p)?;
+    if raw.deactivate.is_none()||raw.stop_processing.is_none(){return Err("Incomplete lifecycle".into());}
+    if !raw.activate.ok_or("Missing activation")?(p,super::RATE as f64,1,BLOCK as u32){return Err("Instrument activation failed".into());}instance.active=true;
+    let delay=latency(p)?;
+    if !raw.start_processing.ok_or("Missing start")?(p){return Err("Instrument start failed".into());}instance.started=true;
+    let run=raw.process.ok_or("Missing process")?;
+    writer.write_all(b"RGM1").and_then(|_|writer.write_all(&(delay as u32).to_le_bytes())).and_then(|_|writer.flush()).map_err(|e|e.to_string())?;
+    let mut events=Vec::with_capacity(MAX_NOTE_EVENTS);let mut time=0i64;let mut buffer=[[0.;BLOCK];2];
+    let out_events=clap_output_events{ctx:ptr::null_mut(),try_push:Some(event_push)};
+    while read_note_block(reader,&mut events)?{
+        if requests.restart.load(Ordering::Acquire){return Err("Instrument requested restart".into());}
+        if requests.callback.swap(false,Ordering::AcqRel){if let Some(f)=raw.on_main_thread{f(p);}}
+        let input_events=clap_input_events{ctx:(&mut events as *mut Vec<clap_event_note>).cast(),size:Some(note_count),get:Some(note_get)};
+        for ch in &mut buffer{ch.fill(0.);}
+        let mut ptrs=[buffer[0].as_mut_ptr(),buffer[1].as_mut_ptr()];
+        let mut out=clap_audio_buffer{data32:ptrs.as_mut_ptr(),data64:ptr::null_mut(),channel_count:2,latency:0,constant_mask:0};
+        let q=clap_process{steady_time:time,frames_count:BLOCK as u32,transport:ptr::null(),audio_inputs:ptr::null(),audio_outputs:&mut out,audio_inputs_count:0,audio_outputs_count:1,in_events:&input_events,out_events:&out_events};
+        if run(p,&q)==CLAP_PROCESS_ERROR||requests.restart.load(Ordering::Acquire)||latency(p)?!=delay{return Err("Instrument reconfiguration or processing failed".into());}
+        let mut block=[[0.;2];BLOCK];
+        for ch in 0..2{for i in 0..BLOCK{let v=buffer[ch][if out.constant_mask&(1u64<<ch)!=0{0}else{i}];if !v.is_finite(){return Err("Invalid instrument audio".into());}block[i][ch]=v.clamp(-1.,1.);}}
+        write_block(writer,&block).map_err(|e|e.to_string())?;time=time.saturating_add(BLOCK as i64);
+    }
+    drop(instance);Ok(())
+}

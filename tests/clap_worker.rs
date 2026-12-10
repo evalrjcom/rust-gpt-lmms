@@ -115,3 +115,16 @@ fn fixture_worker_lifecycle_and_audio(){
     let before=std::fs::read(&output).unwrap();let mut invalid=rack;invalid[1].track=Some(0);std::fs::write(&request,serde_json::to_vec(&invalid).unwrap()).unwrap();
     assert!(!std::process::Command::new(app).arg("--clap-rack-export").arg(&project).arg("pattern").arg(&request).arg(&output).status().unwrap().success());assert_eq!(std::fs::read(&output).unwrap(),before);
 }
+
+#[test]fn persistent_native_instrument_note_stream(){
+    use std::{io::Read,process::{Command,Stdio}};
+    use rust_gpt_lmms::clap_effect::{read_block,write_note_block,NoteEvent,STREAM_BLOCK};
+    let Some(path)=std::env::var_os("RGM_CLAP_FIXTURE")else{return;};let path=std::fs::canonicalize(path).unwrap();
+    let mut child=Command::new(env!("CARGO_BIN_EXE_rust-gpt-lmms")).arg("--clap-instrument-stream").arg(path).arg("1").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input=child.stdin.take().unwrap();let mut output=child.stdout.take().unwrap();let mut hello=[0;8];output.read_exact(&mut hello).unwrap();assert_eq!(&hello[..4],b"RGM1");
+    write_note_block(&mut input,&[NoteEvent{time:11,key:60,velocity:127},NoteEvent{time:20,key:64,velocity:127}]).unwrap();
+    let a=read_block(&mut output).unwrap().unwrap();assert!(a[..11].iter().all(|v|*v==[0.;2]));assert_eq!(a[11],[-0.25;2]);assert_eq!(a[20],[0.5;2]);
+    write_note_block(&mut input,&[NoteEvent{time:3,key:60,velocity:0},NoteEvent{time:8,key:64,velocity:0}]).unwrap();
+    let b=read_block(&mut output).unwrap().unwrap();assert_eq!(b[0],[0.5;2]);assert_eq!(b[3],[-0.25;2]);assert_eq!(b[8..],[[0.;2];STREAM_BLOCK-8]);
+    drop(input);assert!(child.wait().unwrap().success());
+}

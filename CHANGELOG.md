@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.14 — sequenced live CLAP instrument
+- Session-only native instrument target, persistent sample-offset polyphonic note stream and latency-aligned built-in fallback.
+- Channel gain/pan and bus routing preserved; explicit export rejection while live native instruments are enabled.
+- Native fixture note stream regression across blocks.
+
+
 ## 1.0.0-rc.13 — multiple native inserts
 - Dedicated Windows export worker stack; up to four simultaneous native inserts with independent bypass and latency alignment.
 - Multi-channel/master float streaming export with temporary files and atomic failure protection.

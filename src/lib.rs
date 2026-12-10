@@ -369,10 +369,11 @@ impl ProjectSnapshot {
 pub struct MixFrame {
     pub channels:[[f32;2];TRACKS],
     routes:[u8;TRACKS], sends:[f32;TRACKS],
+    pub channel_gain:[[f32;2];TRACKS],
     mixer:fx::MixerFx, click:f32, gain:f32, fade:f32,
 }
 impl MixFrame {
-    pub fn silence()->Self{Self{channels:[[0.;2];TRACKS],routes:[0;TRACKS],sends:[0.;TRACKS],mixer:fx::MixerFx::default(),click:0.,gain:0.,fade:0.}}
+    pub fn silence()->Self{Self{channels:[[0.;2];TRACKS],routes:[0;TRACKS],sends:[0.;TRACKS],channel_gain:[[0.;2];TRACKS],mixer:fx::MixerFx::default(),click:0.,gain:0.,fade:0.}}
 }
 pub struct LiveSequencer {
     project: std::sync::Arc<Project>,
@@ -395,6 +396,7 @@ pub struct LiveSequencer {
     click_accent:bool,
     rack:fx::Rack,
     soundfonts:[Option<soundfont::Playback>;TRACKS],
+    native_track:Option<usize>,native_velocity:[u8;128],native_end:[usize;128],
 }
 impl LiveSequencer {
     pub fn new(project: Project, mode: Mode, looping: bool) -> Result<Self, String> {
@@ -407,7 +409,7 @@ impl LiveSequencer {
         for (i,t) in project.tracks.iter().enumerate(){if let Some(inst)=&t.sf{soundfonts[i]=Some(soundfont::Playback::new(inst)?);}}
         let mut s = Self { project, mode, looping, next_step: 0, playing_step: None,
             remaining: 0, boundary: 0.0, frame: 0, voices: Vec::with_capacity(2048),
-            mix: [(0.0, 0.0); TRACKS], session: [0; TRACKS], peaks: [0.0; TRACKS], audio_voices:Vec::with_capacity(128), filters: [[0.0; 2]; TRACKS], delay: vec![[0.0;2]; (RATE as usize * 3 / 10) * TRACKS], delay_pos: 0,click_age:usize::MAX,click_accent:false,rack:fx::Rack::new(),soundfonts };
+            mix: [(0.0, 0.0); TRACKS], session: [0; TRACKS], peaks: [0.0; TRACKS], audio_voices:Vec::with_capacity(128), filters: [[0.0; 2]; TRACKS], delay: vec![[0.0;2]; (RATE as usize * 3 / 10) * TRACKS], delay_pos: 0,click_age:usize::MAX,click_accent:false,rack:fx::Rack::new(),soundfonts,native_track:None,native_velocity:[0;128],native_end:[0;128] };
         s.refresh_mix();
         Ok(s)
     }
@@ -421,6 +423,16 @@ impl LiveSequencer {
     pub fn apply_snapshot(&mut self,project:std::sync::Arc<Project>)->Result<(),String>{project.validate()?;self.update_shared(project);Ok(())}
     pub fn apply_validated_snapshot(&mut self,project:ProjectSnapshot){self.update_shared(project.0);}
     pub fn from_snapshot(project:ProjectSnapshot,mode:Mode,looping:bool)->Result<Self,String>{Self::from_shared(project.0,mode,looping)}
+    pub fn set_native_track(&mut self,track:Option<usize>)->Result<(),String>{
+        if track.is_some_and(|t|t>=TRACKS){return Err("Invalid native instrument track".into());}
+        self.native_track=track;self.native_velocity=[0;128];self.native_end=[0;128];Ok(())
+    }
+    // Fixed-size key gate snapshot for the frame just rendered. Existing
+    // built-in voices remain available as the latency-aligned fallback.
+    pub fn native_notes(&self)->[u8;128]{
+        let frame=self.frame.saturating_sub(1);
+        std::array::from_fn(|k|if frame<self.native_end[k]{self.native_velocity[k]}else{0})
+    }
     pub fn step(&self) -> Option<usize> { self.playing_step }
     pub fn session(&self) -> [u8; TRACKS] { self.session }
     pub fn take_peaks(&mut self) -> [f32; TRACKS] { std::mem::take(&mut self.peaks) }
@@ -472,6 +484,12 @@ impl LiveSequencer {
             let has_sampler=t.clips().any(|(_,a)|a.sampler);
             for row in 0..PITCHES {
                 let triggered = (row == ROOT_ROW && steps[step]) || (!t.voice.drum() && notes[row][step]);
+                if self.native_track==Some(i)&&((row==ROOT_ROW&&steps[step])||notes[row][step]){
+                    let key=(LOW_NOTE+row as u8)as usize;let vel=velocities[row][step];
+                    self.native_velocity[key]=if vel==0{100}else{vel};
+                    let length=lengths[row][step].max(1).min((STEPS-step)as u8)as f64;
+                    self.native_end[key]=self.frame+(sp*(length-0.15))as usize;
+                }
                 if triggered && has_sampler {
                     let pitch=LOW_NOTE+row as u8;let vel=velocities[row][step];let velocity=if vel==0{1.}else{vel as f32/127.};
                     for (slot,a) in t.clips().filter(|(_,a)|a.sampler){self.audio_voices.retain(|v|v.track!=i||v.slot!=slot||v.pitch!=pitch);if self.audio_voices.len()==self.audio_voices.capacity(){self.audio_voices.remove(0);}self.audio_voices.push(ActiveClip{track:i,slot,pitch,pos:0.,speed:2.0_f64.powf((row as f64-ROOT_ROW as f64)/12.),velocity,clip:a.clone()});}
@@ -516,7 +534,7 @@ impl LiveSequencer {
             let channel_fx=self.project.tracks[i].fx;
             channels[i]=self.rack.channel(i,channels[i],channel_fx);
             let settings = self.project.tracks[i].synth;
-            let (l, r) = self.mix[i];
+            let (l, r) = self.mix[i];mixed.channel_gain[i]=[l,r];
             let d = self.delay_pos * TRACKS + i;
             let delayed = self.delay[d];
             for (ch, gain) in [l,r].into_iter().enumerate() {

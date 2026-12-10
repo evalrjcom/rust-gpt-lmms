@@ -74,3 +74,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC13 bounded native rack
 - Dedicated 16 MiB stack for headless plugin workers corrects Windows export stack overflow. Up to four simultaneous session-only inserts, per-target bypass, maximum channel latency alignment, serial offline float passes and atomic rack export. Native fixture tests multiple channels plus master and duplicate rejection. VST3, native instrument real-time input, hardware calibration and plugin-inclusive stems remain open.
+
+## RC14 live instrument milestone
+- RC12 and RC13 passed all CI and release jobs. RC14 adds one real-time sequenced native CLAP instrument, bounded note event protocol, channel pan/gain and aligned built-in fallback. Direct MIDI audition, native instrument export, plugin editor, VST3 and physical devices remain pending. Do not mark stable yet.

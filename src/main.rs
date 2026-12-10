@@ -122,8 +122,11 @@ fn plugin_worker()->Option<Result<(),String>>{
     match args.get(1).and_then(|a|a.to_str()){
         Some("--clap-scan")=>Some((||{if args.len()!=4{return Err("Invalid scan arguments".into());}let path=std::path::Path::new(&args[2]);let out=std::path::Path::new(&args[3]);
             let list=unsafe{clap_effect::scan(path)}?;let data=serde_json::to_vec(&list).map_err(|e|e.to_string())?;std::fs::write(out,data).map_err(|e|e.to_string())})()),
-        Some("--clap-render")=>Some((||{if args.len()!=6{return Err("Invalid render arguments".into());}let path=std::path::Path::new(&args[2]);let index=args[3].to_str().and_then(|s|s.parse::<u32>().ok()).ok_or("Invalid plugin index")?;
-            let pcm=clap_effect::read_pcm(std::path::Path::new(&args[4]))?;let out=unsafe{clap_effect::process(path,index,&pcm)}?;clap_effect::write_pcm(std::path::Path::new(&args[5]),&out)})()),
+        Some("--clap-params")=>Some((||{if args.len()!=5{return Err("Invalid parameter arguments".into());}
+            let path=std::path::Path::new(&args[2]);let index=args[3].to_str().and_then(|s|s.parse::<u32>().ok()).ok_or("Invalid plugin index")?;
+            let params=unsafe{clap_effect::parameters(path,index)}?;let data=serde_json::to_vec(&params).map_err(|e|e.to_string())?;std::fs::write(&args[4],data).map_err(|e|e.to_string())})()),
+        Some("--clap-render")=>Some((||{if args.len()!=6&&args.len()!=7{return Err("Invalid render arguments".into());}let path=std::path::Path::new(&args[2]);let index=args[3].to_str().and_then(|s|s.parse::<u32>().ok()).ok_or("Invalid plugin index")?;
+            let pcm=clap_effect::read_pcm(std::path::Path::new(&args[4]))?;let settings=if let Some(p)=args.get(6){Some(clap_effect::read_json::<clap_effect::Settings>(std::path::Path::new(p))?)}else{None};let out=unsafe{clap_effect::process_settings(path,index,&pcm,settings.as_ref())}?;clap_effect::write_pcm(std::path::Path::new(&args[5]),&out)})()),
         _=>None
     }
 }
@@ -138,10 +141,10 @@ fn run_worker(args:&[&std::ffi::OsStr])->Result<(),String>{
 }
 fn apply_clap_effect(clip:&AudioClip)->Result<Option<AudioClip>,String>{
     use std::ffi::OsStr;
-    use rust_gpt_lmms::clap_effect::{self,Descriptor};
+    use rust_gpt_lmms::clap_effect::{self,Descriptor,Parameter,Settings};
     let Some(path)=file(false,"*.clap")else{return Ok(None);};
     let path=std::fs::canonicalize(path).map_err(|e|e.to_string())?;
-    if dialog::choice2_default("Native plugins run with your privileges, even in a worker. Only proceed if you trust the selected file. Process offline at default settings?","Cancel","Trust and scan","")!=Some(1){return Ok(None);}
+    if dialog::choice2_default("Native plugins run with your privileges, even in a worker. Only proceed if you trust the selected file. Process offline with optional parameter settings?","Cancel","Trust and scan","")!=Some(1){return Ok(None);}
     let tmp=tempfile::tempdir().map_err(|e|e.to_string())?;
     let scan=tmp.path().join("plugins.json");let input=tmp.path().join("input.raw");let output=tmp.path().join("output.raw");
     run_worker(&[OsStr::new("--clap-scan"),path.as_os_str(),scan.as_os_str()])?;
@@ -154,9 +157,36 @@ fn apply_clap_effect(clip:&AudioClip)->Result<Option<AudioClip>,String>{
         answer.trim().parse::<u32>().map_err(|_|"Invalid plugin index")?
     };
     let d=plugins.iter().find(|d|d.index==index).ok_or("Plugin not listed")?;
+    let params_path=tmp.path().join("params.json");let config=tmp.path().join("config.json");
+    run_worker(&[OsStr::new("--clap-params"),path.as_os_str(),OsStr::new(&index.to_string()),params_path.as_os_str()])?;
+    let params:Vec<Parameter>=clap_effect::read_json(&params_path)?;
+    let mut settings=Settings{plugin_id:d.id.clone(),values:Vec::new(),wet:1.};
+    match dialog::choice2_default("CLAP effect settings","Cancel","Edit values","Load preset"){
+        Some(1)=>{
+            let mut rows=params.iter().take(24).map(|p|format!("{}: {} [{:.4}..{:.4}] current {:.4}",p.id,p.name.chars().take(35).collect::<String>(),p.min,p.max,p.value)).collect::<Vec<_>>();
+            if params.len()>24{rows.push(format!("Showing first 24 of {} editable parameters",params.len()));}
+            let Some(answer)=dialog::input_default(&format!("Enter ID=value pairs, separated by commas. Blank keeps defaults.\n{}",rows.join("\n")),"")else{return Ok(None);};
+            for pair in answer.split(',').map(str::trim).filter(|s|!s.is_empty()){
+                let (k,v)=pair.split_once('=').ok_or("Use ID=value pairs")?;
+                let id=k.trim().parse::<u32>().map_err(|_|"Invalid parameter ID")?;let v=v.trim().parse::<f64>().map_err(|_|"Invalid parameter value")?;
+                let p=params.iter().find(|p|p.id==id).ok_or("Unknown parameter ID")?;
+                if !v.is_finite()||v<p.min||v>p.max||(p.stepped&&v.fract()!=0.){return Err(format!("Invalid value for {}",p.name));}
+                settings.values.push((id,v));
+            }
+            let Some(wet)=dialog::input_default("Wet mix (0–100 percent)","100")else{return Ok(None);};
+            settings.wet=wet.trim().parse::<f64>().map_err(|_|"Invalid wet mix")?/100.;
+        }
+        Some(2)=>{let Some(p)=file(false,"*.rgpreset")else{return Ok(None);};settings=clap_effect::read_json(&p)?;},
+        _=>return Ok(None)
+    }
+    settings.validate()?;if settings.plugin_id!=d.id{return Err("Preset belongs to another plugin".into());}
+    if dialog::choice2_default("Save these parameter settings for reuse?","Cancel","Render only","Save preset")==Some(2){
+        if let Some(p)=file(true,"*.rgpreset"){clap_effect::save_settings(&with_ext(p,"rgpreset"),&settings)?;}
+    }
+    clap_effect::save_settings(&config,&settings)?;
     let pcm:Vec<[i16;2]>=(0..clip.frames()).map(|i|clip.sample(i).unwrap_or([0.;2]).map(|x|(x.clamp(-1.,32767./32768.)*32768.).round()as i16)).collect();
     clap_effect::write_pcm(&input,&pcm)?;
-    run_worker(&[OsStr::new("--clap-render"),path.as_os_str(),OsStr::new(&index.to_string()),input.as_os_str(),output.as_os_str()])?;
+    run_worker(&[OsStr::new("--clap-render"),path.as_os_str(),OsStr::new(&index.to_string()),input.as_os_str(),output.as_os_str(),config.as_os_str()])?;
     let pcm=clap_effect::read_pcm(&output)?;
     if pcm.len()!=clip.frames(){return Err("Plugin changed clip duration unexpectedly".into());}
     let mut result=AudioClip::from_pcm(format!("{} + {}",clip.name,d.name),pcm,clip.start_bar)?;
@@ -226,7 +256,7 @@ fn desktop_main(){
     let mut audio = if smoke{None}else{Audio::new().ok()};
     let mut capture:Option<(usize,usize,bool,devices::Capture,Option<Sink>)>=None;
     let mut midi_input:Option<midir::MidiInputConnection<()>>=None;
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC6");
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC7");
     win.set_color(c(BG));
     let mut viewport=fltk::group::Scroll::new(0,0,1120,768,"");
     viewport.set_type(fltk::group::ScrollType::Both);
@@ -744,7 +774,7 @@ fn desktop_main(){
             }
             refresh(&st,&mut selected,&mut voice,&mut gain,&mut pan,&mut mute,&mut solo,&mut bpm,&mut master);
             pattern.set_value(st.p.preview as i32);page.set_value(st.page as i32);track_page.set_value(st.track_page as i32);pitch_page.set_value(st.pitch_page as i32);swing.set_value(st.p.swing as f64);metro.set_value(st.p.metronome);
-            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC6 *"}else{"Rust GPT LMMS — 1.0 RC6"});
+            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC7 *"}else{"Rust GPT LMMS — 1.0 RC7"});
             drop(st); editor.redraw();
         }
     }

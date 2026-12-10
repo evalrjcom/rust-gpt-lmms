@@ -4,7 +4,8 @@
 //! This is not a sandbox, a real-time insert host, or a general CLAP instrument host.
 use clap_sys::{
     audio_buffer::clap_audio_buffer, entry::clap_plugin_entry,
-    events::{clap_event_header,clap_input_events,clap_output_events},
+    events::{clap_event_header,clap_input_events,clap_output_events,clap_event_param_value,CLAP_CORE_EVENT_SPACE_ID,CLAP_EVENT_PARAM_VALUE},
+    ext::params::{clap_plugin_params,clap_param_info,CLAP_PARAM_IS_READONLY,CLAP_PARAM_IS_STEPPED,CLAP_PARAM_IS_HIDDEN},
     ext::audio_ports::{clap_audio_port_info,clap_plugin_audio_ports},
     factory::plugin_factory::clap_plugin_factory, host::clap_host,
     plugin::clap_plugin, process::{clap_process,CLAP_PROCESS_ERROR},
@@ -17,6 +18,13 @@ const BLOCK:usize=256;
 const MAX_PLUGINS:u32=256;
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Descriptor{pub index:u32,pub id:String,pub name:String}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct Parameter{pub id:u32,pub name:String,pub min:f64,pub max:f64,pub value:f64,pub stepped:bool}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct Settings{pub plugin_id:String,pub values:Vec<(u32,f64)>,pub wet:f64}
+impl Settings{pub fn validate(&self)->Result<(),String>{if self.plugin_id.len()>4096||self.values.len()>256||!self.wet.is_finite()||!(0.0..=1.).contains(&self.wet)||self.values.iter().any(|(_,v)|!v.is_finite()){return Err("Invalid effect settings".into());}let mut ids=std::collections::HashSet::new();if self.values.iter().any(|(id,_)|!ids.insert(*id)){return Err("Duplicate parameter ID".into());}Ok(())}}
+pub fn read_json<T:serde::de::DeserializeOwned>(path:&Path)->Result<T,String>{use std::io::Read;let mut b=Vec::new();std::fs::File::open(path).map_err(|e|e.to_string())?.take(2*1024*1024+1).read_to_end(&mut b).map_err(|e|e.to_string())?;if b.len()>2*1024*1024{return Err("Settings file too large".into());}serde_json::from_slice(&b).map_err(|e|e.to_string())}
+pub fn save_settings(path:&Path,s:&Settings)->Result<(),String>{use std::io::Write;s.validate()?;let dir=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));let mut f=tempfile::NamedTempFile::new_in(dir).map_err(|e|e.to_string())?;serde_json::to_writer_pretty(f.as_file_mut(),s).map_err(|e|e.to_string())?;f.flush().map_err(|e|e.to_string())?;f.as_file().sync_all().map_err(|e|e.to_string())?;f.persist(path).map_err(|e|e.to_string())?;Ok(())}
 
 struct Entry{raw:*const clap_plugin_entry,_lib:libloading::Library}
 impl Entry{
@@ -63,8 +71,47 @@ unsafe extern "C" fn extension(_: *const clap_host,_:*const c_char)->*const c_vo
 unsafe extern "C" fn restart(h:*const clap_host){if let Some(r)=((*h).host_data as *const Requests).as_ref(){r.restart.store(true,Ordering::Release);}}
 unsafe extern "C" fn callback(h:*const clap_host){if let Some(r)=((*h).host_data as *const Requests).as_ref(){r.callback.store(true,Ordering::Release);}}
 unsafe extern "C" fn request_process(_: *const clap_host){}
-unsafe extern "C" fn event_count(_: *const clap_input_events)->u32{0}
-unsafe extern "C" fn event_get(_: *const clap_input_events,_:u32)->*const clap_event_header{ptr::null()}
+unsafe extern "C" fn event_count(list: *const clap_input_events)->u32{let v=((*list).ctx as *const Vec<clap_event_param_value>).as_ref();v.map_or(0,|v|v.len()as u32)}
+unsafe extern "C" fn event_get(list: *const clap_input_events,i:u32)->*const clap_event_header{let Some(v)=((*list).ctx as *const Vec<clap_event_param_value>).as_ref()else{return ptr::null();};v.get(i as usize).map_or(ptr::null(),|x|&x.header)}
+unsafe fn parameter_info(p:*const clap_plugin)->Result<Vec<(Parameter,*mut c_void)>,String>{
+    let ext=(*p).get_extension.ok_or("Missing plugin extension API")?;
+    let Some(params)=(ext(p,b"clap.params\0".as_ptr().cast())as *const clap_plugin_params).as_ref()else{return Ok(Vec::new());};
+    let count=params.count.ok_or("Missing parameter count")?(p);
+    if count>16384{return Err("Plugin parameter count exceeds limit".into());}
+    let info=params.get_info.ok_or("Missing parameter info")?;
+    let value=params.get_value.ok_or("Missing parameter value")?;
+    let mut result=Vec::new();
+    for i in 0..count{let mut x:clap_param_info=std::mem::zeroed();if !info(p,i,&mut x){continue;}
+        if x.flags&(CLAP_PARAM_IS_READONLY|CLAP_PARAM_IS_HIDDEN)!=0{continue;}
+        let mut v=x.default_value;if !value(p,x.id,&mut v)||!v.is_finite(){v=x.default_value;}
+        if !x.min_value.is_finite()||!x.max_value.is_finite()||x.min_value>x.max_value||!v.is_finite(){continue;}
+        let name=String::from_utf8_lossy(&x.name.iter().take_while(|&&v|v!=0).map(|&v|v as u8).collect::<Vec<_>>()).into_owned();
+        result.push((Parameter{id:x.id,name,min:x.min_value,max:x.max_value,value:v.clamp(x.min_value,x.max_value),stepped:x.flags&CLAP_PARAM_IS_STEPPED!=0},x.cookie));
+        if result.len()==256{break;}
+    }Ok(result)
+}
+fn host_for(requests:&mut Requests)->clap_host{clap_host{clap_version:CLAP_VERSION,host_data:(requests as *mut Requests).cast(),
+    name:b"Rust GPT LMMS\0".as_ptr().cast(),vendor:b"Rust GPT LMMS\0".as_ptr().cast(),url:b"https://github.com/evalrjcom/rust-gpt-lmms\0".as_ptr().cast(),version:b"1.0\0".as_ptr().cast(),
+    get_extension:Some(extension),request_restart:Some(restart),request_process:Some(request_process),request_callback:Some(callback)}}
+unsafe fn instance_for(factory:&clap_plugin_factory,host:&clap_host,id:&str)->Result<Instance,String>{
+    let id=CString::new(id).map_err(|_|"Invalid plugin ID")?;
+    let p=factory.create_plugin.ok_or("Missing factory create")?(factory,host,id.as_ptr());
+    let raw=p.as_ref().ok_or("Plugin creation failed")?;
+    if raw.destroy.is_none(){return Err("Missing plugin destroy".into());}
+    let instance=Instance{raw:p,active:false,started:false};
+    if !raw.init.ok_or("Missing plugin init")?(p){return Err("Plugin init failed".into());}
+    Ok(instance)
+}
+/// # Safety
+/// Execute trusted native code only in an explicitly authorized worker.
+pub unsafe fn parameters(path:&Path,index:u32)->Result<Vec<Parameter>,String>{
+    let entry=Entry::open(path)?;let factory=entry.factory()?;
+    let descriptor=list(factory)?.into_iter().find(|d|d.index==index).ok_or("Plugin index unavailable")?;
+    let mut requests=Requests{restart:AtomicBool::new(false),callback:AtomicBool::new(false)};
+    let host=host_for(&mut requests);let instance=instance_for(factory,&host,&descriptor.id)?;
+    validate_ports(instance.raw)?;
+    Ok(parameter_info(instance.raw)?.into_iter().map(|(p,_)|p).collect())
+}
 unsafe extern "C" fn event_push(_: *const clap_output_events,_:*const clap_event_header)->bool{false}
 struct Instance{raw:*const clap_plugin,active:bool,started:bool}
 impl Drop for Instance{
@@ -89,33 +136,36 @@ unsafe fn validate_ports(p:*const clap_plugin)->Result<(),String>{
 }
 /// # Safety
 /// The selected library must be trusted. This function invokes its native ABI.
-/// Processing uses default plugin parameters, fixed-size blocks, no MIDI or state.
+/// Processing uses fixed-size blocks, optional parameter values, no MIDI or opaque plugin state.
 /// The caller must isolate the native library from the main DAW process.
-pub unsafe fn process(path:&Path,index:u32,pcm:&[[i16;2]])->Result<Vec<[i16;2]>,String>{
+pub unsafe fn process(path:&Path,index:u32,pcm:&[[i16;2]])->Result<Vec<[i16;2]>,String>{process_settings(path,index,pcm,None)}
+/// # Safety
+/// Execute trusted native code only in a separate worker.
+pub unsafe fn process_settings(path:&Path,index:u32,pcm:&[[i16;2]],settings:Option<&Settings>)->Result<Vec<[i16;2]>,String>{
     if pcm.is_empty()||pcm.len()>super::media::MAX_AUDIO_FRAMES{return Err("Invalid clip duration".into());}
     let entry=Entry::open(path)?;
     let factory=entry.factory()?;
     let descriptor=list(factory)?.into_iter().find(|d|d.index==index).ok_or("Plugin index unavailable")?;
-    let id=CString::new(descriptor.id).map_err(|_|"Invalid plugin ID")?;
     let mut requests=Requests{restart:AtomicBool::new(false),callback:AtomicBool::new(false)};
-    let host=clap_host{clap_version:CLAP_VERSION,host_data:(&mut requests as *mut Requests).cast(),
-        name:b"Rust GPT LMMS\0".as_ptr().cast(),vendor:b"Rust GPT LMMS\0".as_ptr().cast(),
-        url:b"https://github.com/evalrjcom/rust-gpt-lmms\0".as_ptr().cast(),version:b"1.0\0".as_ptr().cast(),
-        get_extension:Some(extension),request_restart:Some(restart),request_process:Some(request_process),request_callback:Some(callback)};
-    let p=factory.create_plugin.ok_or("Missing factory create")?(factory,&host,id.as_ptr());
-    let raw=p.as_ref().ok_or("Plugin creation failed")?;
-    if raw.destroy.is_none(){return Err("Missing plugin destroy".into())};
-    let mut instance=Instance{raw:p,active:false,started:false};
-    let init=raw.init.ok_or("Missing plugin init")?;
-    if !init(p){return Err("Plugin init failed".into());}
-    validate_ports(p)?;
+    let host=host_for(&mut requests);let mut instance=instance_for(factory,&host,&descriptor.id)?;
+    let p=instance.raw;let raw=&*p;validate_ports(p)?;
+    let mut parameter_events=Vec::new();
+    if let Some(s)=settings{
+        s.validate()?;if s.plugin_id!=descriptor.id{return Err("Preset belongs to a different plugin ID".into());}
+        let info=parameter_info(p)?;
+        for &(id,v) in &s.values{let (meta,cookie)=info.iter().find(|(x,_)|x.id==id).ok_or("Unknown or read-only parameter")?;
+            if v<meta.min||v>meta.max||(meta.stepped&&v.fract()!=0.){return Err(format!("Parameter {} out of range",meta.name));}
+            parameter_events.push(clap_event_param_value{header:clap_event_header{size:std::mem::size_of::<clap_event_param_value>()as u32,time:0,space_id:CLAP_CORE_EVENT_SPACE_ID,type_:CLAP_EVENT_PARAM_VALUE,flags:0},param_id:id,cookie:*cookie,note_id:-1,port_index:-1,channel:-1,key:-1,value:v});
+        }
+    }
+    let wet=settings.map_or(1.,|s|s.wet)as f32;
     if raw.deactivate.is_none()||raw.stop_processing.is_none(){return Err("Incomplete processing lifecycle".into());}
     if !raw.activate.ok_or("Missing activate")?(p,super::RATE as f64,1,BLOCK as u32){return Err("Plugin activation failed".into());}
     instance.active=true;
     if !raw.start_processing.ok_or("Missing start processing")?(p){return Err("Plugin start failed".into());}
     instance.started=true;
     let run=raw.process.ok_or("Missing process callback")?;
-    let events=clap_input_events{ctx:ptr::null_mut(),size:Some(event_count),get:Some(event_get)};
+    let mut events=clap_input_events{ctx:ptr::null_mut(),size:Some(event_count),get:Some(event_get)};
     let out_events=clap_output_events{ctx:ptr::null_mut(),try_push:Some(event_push)};
     let mut output=Vec::with_capacity(pcm.len());
     let mut input=[[0.0f32;BLOCK];2];let mut result=[[0.0f32;BLOCK];2];
@@ -127,6 +177,7 @@ pub unsafe fn process(path:&Path,index:u32,pcm:&[[i16;2]])->Result<Vec<[i16;2]>,
         let mut output_ptrs=[result[0].as_mut_ptr(),result[1].as_mut_ptr()];
         let input_buffer=clap_audio_buffer{data32:input_ptrs.as_mut_ptr(),data64:ptr::null_mut(),channel_count:2,latency:0,constant_mask:0};
         let mut output_buffer=clap_audio_buffer{data32:output_ptrs.as_mut_ptr(),data64:ptr::null_mut(),channel_count:2,latency:0,constant_mask:0};
+        events.ctx=if i==0{(&mut parameter_events as *mut Vec<clap_event_param_value>).cast()}else{ptr::null_mut()};
         let block=clap_process{steady_time:(i*BLOCK)as i64,frames_count:chunk.len()as u32,transport:ptr::null(),
             audio_inputs:&input_buffer,audio_outputs:&mut output_buffer,audio_inputs_count:1,audio_outputs_count:1,in_events:&events,out_events:&out_events};
         let status=run(p,&block);
@@ -134,7 +185,7 @@ pub unsafe fn process(path:&Path,index:u32,pcm:&[[i16;2]])->Result<Vec<[i16;2]>,
         for j in 0..chunk.len(){let mut frame=[0i16;2];for ch in 0..2{
             let k=if output_buffer.constant_mask&(1u64<<ch)!=0{0}else{j};
             let v=result[ch][k];if !v.is_finite(){return Err("Plugin emitted non-finite audio".into());}
-            frame[ch]=(v.clamp(-1.,32767./32768.)*32768.).round()as i16;
+            let mixed=v*wet+input[ch][j]*(1.-wet);frame[ch]=(mixed.clamp(-1.,32767./32768.)*32768.).round()as i16;
         }output.push(frame);}
     }
     if requests.restart.load(Ordering::Acquire){return Err("Plugin requested an unsupported restart".into());}

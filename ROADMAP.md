@@ -53,3 +53,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC6 reliability milestone
 - RC4 core, desktop, GUI and virtual-output jobs succeeded; release publication returned HTTP 403. RC6 preserves a checksum-verified bundle before publication and adds streamed exports plus dense offline stress checks. Physical input/output and live VST3/CLAP hosting remain release gates.
+
+## RC7 parameter milestone
+- RC6 Windows and Linux CI and publication succeeded. RC7 adds offline CLAP parameter enumeration, range validation, parameter events, dry/wet blend and path-free reusable presets. Opaque plugin state, latency/tail handling, real-time inserts, VST3 and physical hardware validation remain open.

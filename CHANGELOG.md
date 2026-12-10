@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.7 — CLAP parameter presets
+- Enumerate visible writable parameters; validate ID, range and stepped values.
+- Deliver parameter events, dry/wet mixing and reusable path-free parameter presets.
+- Extend native fixture test for parameter delivery, wet mix and invalid values.
+
+
 ## 1.0.0-rc.6 — streaming export and release reliability
 - Atomic streamed WAV export, no-clobber stems, failure preservation and sample-equivalence tests.
 - Cross-platform dense 16-track offline render stress check.

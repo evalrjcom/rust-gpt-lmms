@@ -7,6 +7,7 @@ pub mod compose;
 pub mod fx;
 pub mod soundfont;
 pub mod compatibility;
+pub mod clap_effect;
 
 pub const TRACKS: usize = 16;
 pub const PAGE_TRACKS: usize=8;

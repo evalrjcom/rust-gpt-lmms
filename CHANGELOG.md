@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0-rc.5 — experimental CLAP offline processing
+- Explicit trust prompt, per-file descriptor scan and separate worker for default-parameter stereo effect rendering.
+- Bounded PCM, timeout, finite-output validation, lifecycle cleanup, undoable clip replacement.
+- Original native CLAP test fixture and cross-platform worker integration tests.
+- No realtime inserts, VST3, plugin GUI, state recall or latency/tail compensation yet.
+
+
 ## 1.0.0-rc.4 — integration and release verification
 - Idempotent queued capture completion avoids inadvertent microphone restart.
 - Linux virtual output smoke test verifies actual output stream, meter, clock, next-bar gate and transport controls.

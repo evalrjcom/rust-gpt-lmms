@@ -37,6 +37,20 @@ jobs:
           sudo apt-get install -y cmake ninja-build pkg-config libasound2-dev libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev libxrender-dev libxfixes-dev libpango1.0-dev libgl1-mesa-dev libglu1-mesa-dev xvfb xauth
       - run: cmake --version
       - run: cargo test
+      - name: Compile original CLAP test fixture
+        run: cargo build --example clap_fixture
+      - name: Linux CLAP worker integration
+        if: runner.os == 'Linux'
+        run: |
+          cp target/debug/examples/libclap_fixture.so "$RUNNER_TEMP/gain.clap"
+          RGM_CLAP_FIXTURE="$RUNNER_TEMP/gain.clap" cargo test --test clap_worker
+      - name: Windows CLAP worker integration
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Copy-Item target/debug/examples/clap_fixture.dll "$env:RUNNER_TEMP/gain.clap"
+          $env:RGM_CLAP_FIXTURE = "$env:RUNNER_TEMP/gain.clap"
+          cargo test --test clap_worker
       - run: cargo build --release
       - name: Linux GUI smoke test (all nine editors)
         if: runner.os == 'Linux'

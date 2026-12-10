@@ -47,3 +47,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC4 integration milestone
 - RC2 Windows/Linux build, core and Linux GUI smoke gates passed; RC4 adds a virtual audio output smoke test and end-to-end project/recovery format, WAV/stem and MIDI round-trip tests. Stable release still requires physical device checks and native plugin hosting.
+
+## RC5 CLAP milestone
+- Experimental offline CLAP stereo effect scan and render in an explicitly authorized worker process; original fixture tests processing. This is not a sandbox, full CLAP host, or completion of the native plugin gate. Live inserts, parameter/state recall, instrument hosting, VST3, and real plugin compatibility tests remain open.

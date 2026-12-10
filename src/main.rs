@@ -179,7 +179,7 @@ fn select_live_clap()->Result<Option<live_insert::Config>,String>{
     let d=plugins.iter().find(|p|p.index==index).ok_or("Plugin not listed")?;
     let mut settings=match dialog::choice2_default("Live master effect settings","Cancel","Use defaults","Load preset"){
         Some(1)=>clap_effect::Settings{plugin_id:d.id.clone(),values:Vec::new(),wet:1.,native_state:None},
-        Some(2)=>{let Some(p)=file(false,"*.rgpreset")else{return Ok(None);};clap_effect::read_json(&p)?;},
+        Some(2)=>{let Some(p)=file(false,"*.rgpreset")else{return Ok(None);};clap_effect::read_json(&p)?},
         _=>return Ok(None)
     };
     settings.validate()?;if settings.plugin_id!=d.id{return Err("Preset belongs to another plugin".into());}

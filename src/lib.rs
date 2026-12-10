@@ -645,3 +645,19 @@ mod arrangement_tests{
     let p:Project=serde_json::from_value(v).unwrap();assert!(p.validate().is_ok());assert!(p.tracks[4].notes[ROOT_ROW][0]);assert!(!p.tracks[4].notes[0][0]);assert_eq!(p.tracks.len(),16);assert!(p.tracks[15].pattern(15).is_empty());
 }
 }
+
+#[cfg(test)]
+mod release_candidate_tests {
+    use super::*;
+    #[test]
+    fn recovered_project_and_validated_snapshot_round_trip() {
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("recovery.rgm");
+        let mut p=Project::demo();p.bpm=137;p.tracks[15].name="Recovery test".into();
+        p.save(&path).unwrap();let loaded=Project::load(&path).unwrap();
+        assert_eq!(loaded.bpm,137);assert_eq!(loaded.tracks[15].name,"Recovery test");
+        let snap=ProjectSnapshot::new(loaded).unwrap();
+        let mut engine=LiveSequencer::from_snapshot(snap.clone(),Mode::Song,false).unwrap();
+        engine.apply_validated_snapshot(snap);assert!(engine.next_frame().is_some());
+        p.bpm=0;assert!(ProjectSnapshot::new(p).is_err());
+    }
+}

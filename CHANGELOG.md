@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.0-rc.2 — recovery safety
+- Exit without touching an existing recovery snapshot if recovery is cancelled or cannot be parsed.
+- Release the shared playback mutex before writing the autosave snapshot.
+- Add round-trip and invalid-snapshot regression coverage.
+
 ## 1.0.0-rc.1 — release candidate
 - Scrollable resizable desktop viewport, unsaved-change confirmation and local 60-second recovery snapshots.
 - Validated immutable playback updates; no project-wide validation on the audio callback.

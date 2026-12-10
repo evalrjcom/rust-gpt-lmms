@@ -125,8 +125,8 @@ fn plugin_worker()->Option<Result<(),String>>{
         Some("--clap-params")=>Some((||{if args.len()!=5{return Err("Invalid parameter arguments".into());}
             let path=std::path::Path::new(&args[2]);let index=args[3].to_str().and_then(|s|s.parse::<u32>().ok()).ok_or("Invalid plugin index")?;
             let params=unsafe{clap_effect::parameters(path,index)}?;let data=serde_json::to_vec(&params).map_err(|e|e.to_string())?;std::fs::write(&args[4],data).map_err(|e|e.to_string())})()),
-        Some("--clap-render")=>Some((||{if args.len()!=6&&args.len()!=7{return Err("Invalid render arguments".into());}let path=std::path::Path::new(&args[2]);let index=args[3].to_str().and_then(|s|s.parse::<u32>().ok()).ok_or("Invalid plugin index")?;
-            let pcm=clap_effect::read_pcm(std::path::Path::new(&args[4]))?;let settings=if let Some(p)=args.get(6){Some(clap_effect::read_json::<clap_effect::Settings>(std::path::Path::new(p))?)}else{None};let out=unsafe{clap_effect::process_settings(path,index,&pcm,settings.as_ref())}?;clap_effect::write_pcm(std::path::Path::new(&args[5]),&out)})()),
+        Some("--clap-render")=>Some((||{if !(6..=8).contains(&args.len()){return Err("Invalid render arguments".into());}let path=std::path::Path::new(&args[2]);let index=args[3].to_str().and_then(|s|s.parse::<u32>().ok()).ok_or("Invalid plugin index")?;
+            let pcm=clap_effect::read_pcm(std::path::Path::new(&args[4]))?;let settings=if let Some(p)=args.get(6){Some(clap_effect::read_json::<clap_effect::Settings>(std::path::Path::new(p))?)}else{None};let (out,state)=unsafe{clap_effect::render_with_state(path,index,&pcm,settings.as_ref(),args.len()==8)}?;clap_effect::write_pcm(std::path::Path::new(&args[5]),&out)?;if let Some(p)=args.get(7){std::fs::write(p,serde_json::to_vec(&state).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;}Ok(())})()),
         _=>None
     }
 }
@@ -160,7 +160,7 @@ fn apply_clap_effect(clip:&AudioClip)->Result<Option<AudioClip>,String>{
     let params_path=tmp.path().join("params.json");let config=tmp.path().join("config.json");
     run_worker(&[OsStr::new("--clap-params"),path.as_os_str(),OsStr::new(&index.to_string()),params_path.as_os_str()])?;
     let params:Vec<Parameter>=clap_effect::read_json(&params_path)?;
-    let mut settings=Settings{plugin_id:d.id.clone(),values:Vec::new(),wet:1.};
+    let mut settings=Settings{plugin_id:d.id.clone(),values:Vec::new(),wet:1.,native_state:None};
     match dialog::choice2_default("CLAP effect settings","Cancel","Edit values","Load preset"){
         Some(1)=>{
             let mut rows=params.iter().take(24).map(|p|format!("{}: {} [{:.4}..{:.4}] current {:.4}",p.id,p.name.chars().take(35).collect::<String>(),p.min,p.max,p.value)).collect::<Vec<_>>();
@@ -180,18 +180,23 @@ fn apply_clap_effect(clip:&AudioClip)->Result<Option<AudioClip>,String>{
         _=>return Ok(None)
     }
     settings.validate()?;if settings.plugin_id!=d.id{return Err("Preset belongs to another plugin".into());}
+    if settings.native_state.is_some()&&dialog::choice2_default("This preset contains native plugin state. Only load state from a trusted source.","Cancel","Load state","")!=Some(1){return Ok(None);}
     for &(id,v) in &settings.values{let p=params.iter().find(|p|p.id==id).ok_or("Preset references an unavailable parameter")?;if v<p.min||v>p.max||(p.stepped&&v.fract()!=0.){return Err(format!("Preset value invalid for {}",p.name));}}
-    match dialog::choice2_default("Save these parameter settings for reuse?","Cancel","Render only","Save preset"){
-        Some(1)=>{},
-        Some(2)=>{let Some(p)=file(true,"*.rgpreset")else{return Ok(None);};clap_effect::save_settings(&with_ext(p,"rgpreset"),&settings)?;},
+    let save_path=match dialog::choice2_default("Save effect preset (including native state if supported)?","Cancel","Render only","Save preset"){
+        Some(1)=>None,
+        Some(2)=>{let Some(p)=file(true,"*.rgpreset")else{return Ok(None);};Some(with_ext(p,"rgpreset"))},
         _=>return Ok(None),
-    }
+    };
     clap_effect::save_settings(&config,&settings)?;
     let pcm:Vec<[i16;2]>=(0..clip.frames()).map(|i|clip.sample(i).unwrap_or([0.;2]).map(|x|(x.clamp(-1.,32767./32768.)*32768.).round()as i16)).collect();
     clap_effect::write_pcm(&input,&pcm)?;
-    run_worker(&[OsStr::new("--clap-render"),path.as_os_str(),OsStr::new(&index.to_string()),input.as_os_str(),output.as_os_str(),config.as_os_str()])?;
+    let index_text=index.to_string();let state_path=tmp.path().join("state.json");
+    let mut args=vec![OsStr::new("--clap-render"),path.as_os_str(),OsStr::new(&index_text),input.as_os_str(),output.as_os_str(),config.as_os_str()];
+    if save_path.is_some(){args.push(state_path.as_os_str());}
+    run_worker(&args)?;
     let pcm=clap_effect::read_pcm(&output)?;
     if pcm.len()!=clip.frames(){return Err("Plugin changed clip duration unexpectedly".into());}
+    if let Some(p)=save_path{settings.native_state=clap_effect::read_json(&state_path)?;if settings.native_state.is_some(){settings.values.clear();}clap_effect::save_settings(&p,&settings)?;}
     let mut result=AudioClip::from_pcm(format!("{} + {}",clip.name,d.name),pcm,clip.start_bar)?;
     result.fade=0;result.sampler=clip.sampler;Ok(Some(result))
 }
@@ -259,7 +264,7 @@ fn desktop_main(){
     let mut audio = if smoke{None}else{Audio::new().ok()};
     let mut capture:Option<(usize,usize,bool,devices::Capture,Option<Sink>)>=None;
     let mut midi_input:Option<midir::MidiInputConnection<()>>=None;
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC7");
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC8");
     win.set_color(c(BG));
     let mut viewport=fltk::group::Scroll::new(0,0,1120,768,"");
     viewport.set_type(fltk::group::ScrollType::Both);
@@ -777,7 +782,7 @@ fn desktop_main(){
             }
             refresh(&st,&mut selected,&mut voice,&mut gain,&mut pan,&mut mute,&mut solo,&mut bpm,&mut master);
             pattern.set_value(st.p.preview as i32);page.set_value(st.page as i32);track_page.set_value(st.track_page as i32);pitch_page.set_value(st.pitch_page as i32);swing.set_value(st.p.swing as f64);metro.set_value(st.p.metronome);
-            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC7 *"}else{"Rust GPT LMMS — 1.0 RC7"});
+            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC8 *"}else{"Rust GPT LMMS — 1.0 RC8"});
             drop(st); editor.redraw();
         }
     }

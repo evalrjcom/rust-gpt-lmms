@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.8 — native CLAP state and fixed latency
+- Bounded native state save/load, backward-compatible presets and explicit state trust confirmation.
+- Offline fixed latency compensation for wet/dry processing; reject changing or excessive latency.
+- Delayed gain fixture tests sample alignment and native state recall.
+
+
 ## 1.0.0-rc.7 — CLAP parameter presets
 - Enumerate visible writable parameters; validate ID, range and stepped values.
 - Deliver parameter events, dry/wet mixing and reusable path-free parameter presets.

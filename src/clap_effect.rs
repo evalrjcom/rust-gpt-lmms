@@ -7,24 +7,31 @@ use clap_sys::{
     events::{clap_event_header,clap_input_events,clap_output_events,clap_event_param_value,CLAP_CORE_EVENT_SPACE_ID,CLAP_EVENT_PARAM_VALUE},
     ext::params::{clap_plugin_params,clap_param_info,CLAP_PARAM_IS_READONLY,CLAP_PARAM_IS_STEPPED,CLAP_PARAM_IS_HIDDEN},
     ext::audio_ports::{clap_audio_port_info,clap_plugin_audio_ports},
+    ext::{state::clap_plugin_state,latency::clap_plugin_latency},
+    stream::{clap_istream,clap_ostream},
     factory::plugin_factory::clap_plugin_factory, host::clap_host,
     plugin::clap_plugin, process::{clap_process,CLAP_PROCESS_ERROR},
     version::CLAP_VERSION,
 };
 use serde::{Deserialize,Serialize};
+use base64::{Engine as _,engine::general_purpose::STANDARD};
 use std::{ffi::{c_char,c_void,CStr,CString},path::Path,ptr,
     sync::atomic::{AtomicBool,Ordering}};
 const BLOCK:usize=256;
 const MAX_PLUGINS:u32=256;
+const MAX_STATE:usize=1024*1024;
+const MAX_LATENCY:usize=44100*2;
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Descriptor{pub index:u32,pub id:String,pub name:String}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Parameter{pub id:u32,pub name:String,pub min:f64,pub max:f64,pub value:f64,pub stepped:bool}
 #[derive(Clone,Debug,Serialize,Deserialize)]
-pub struct Settings{pub plugin_id:String,pub values:Vec<(u32,f64)>,pub wet:f64}
-impl Settings{pub fn validate(&self)->Result<(),String>{if self.plugin_id.len()>4096||self.values.len()>256||!self.wet.is_finite()||!(0.0..=1.).contains(&self.wet)||self.values.iter().any(|(_,v)|!v.is_finite()){return Err("Invalid effect settings".into());}let mut ids=std::collections::HashSet::new();if self.values.iter().any(|(id,_)|!ids.insert(*id)){return Err("Duplicate parameter ID".into());}Ok(())}}
+pub struct Settings{pub plugin_id:String,pub values:Vec<(u32,f64)>,pub wet:f64,#[serde(default,skip_serializing_if="Option::is_none")]pub native_state:Option<String>}
+impl Settings{pub fn validate(&self)->Result<(),String>{if let Some(state)=&self.native_state{decode_state(state)?;}if self.plugin_id.len()>4096||self.values.len()>256||!self.wet.is_finite()||!(0.0..=1.).contains(&self.wet)||self.values.iter().any(|(_,v)|!v.is_finite()){return Err("Invalid effect settings".into());}let mut ids=std::collections::HashSet::new();if self.values.iter().any(|(id,_)|!ids.insert(*id)){return Err("Duplicate parameter ID".into());}Ok(())}}
 pub fn read_json<T:serde::de::DeserializeOwned>(path:&Path)->Result<T,String>{use std::io::Read;let mut b=Vec::new();std::fs::File::open(path).map_err(|e|e.to_string())?.take(2*1024*1024+1).read_to_end(&mut b).map_err(|e|e.to_string())?;if b.len()>2*1024*1024{return Err("Settings file too large".into());}serde_json::from_slice(&b).map_err(|e|e.to_string())}
 pub fn save_settings(path:&Path,s:&Settings)->Result<(),String>{use std::io::Write;s.validate()?;let dir=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));let mut f=tempfile::NamedTempFile::new_in(dir).map_err(|e|e.to_string())?;serde_json::to_writer_pretty(f.as_file_mut(),s).map_err(|e|e.to_string())?;f.flush().map_err(|e|e.to_string())?;f.as_file().sync_all().map_err(|e|e.to_string())?;f.persist(path).map_err(|e|e.to_string())?;Ok(())}
+
+fn decode_state(s:&str)->Result<Vec<u8>,String>{if s.len()>MAX_STATE*4/3+4{return Err("Native state exceeds 1 MiB".into());}let b=STANDARD.decode(s).map_err(|_|"Invalid native state encoding")?;if b.len()>MAX_STATE{return Err("Native state exceeds 1 MiB".into());}Ok(b)}
 
 struct Entry{raw:*const clap_plugin_entry,_lib:libloading::Library}
 impl Entry{
@@ -122,6 +129,39 @@ impl Drop for Instance{
         if let Some(f)=p.destroy{f(self.raw);}
     }}
 }
+struct StateWriter{bytes:Vec<u8>,failed:bool}
+struct StateReader<'a>{bytes:&'a [u8],pos:usize}
+unsafe extern "C" fn write_state(stream:*const clap_ostream,buf:*const c_void,size:u64)->i64{
+    let w=&mut *((*stream).ctx as *mut StateWriter);
+    if size==0{return 0;}
+    if buf.is_null()||size>(MAX_STATE-w.bytes.len())as u64{w.failed=true;return -1;}
+    w.bytes.extend_from_slice(std::slice::from_raw_parts(buf.cast::<u8>(),size as usize));size as i64
+}
+unsafe extern "C" fn read_state(stream:*const clap_istream,buf:*mut c_void,size:u64)->i64{
+    let r=&mut *((*stream).ctx as *mut StateReader<'_>);
+    let n=size.min((r.bytes.len()-r.pos)as u64)as usize;
+    if n==0{return 0;}if buf.is_null(){return -1;}
+    ptr::copy_nonoverlapping(r.bytes.as_ptr().add(r.pos),buf.cast::<u8>(),n);r.pos+=n;n as i64
+}
+unsafe fn state_extension(p:*const clap_plugin)->Option<&'static clap_plugin_state>{let ext=(*p).get_extension?;(ext(p,b"clap.state\0".as_ptr().cast())as *const clap_plugin_state).as_ref()}
+unsafe fn load_state(p:*const clap_plugin,encoded:&str)->Result<(),String>{
+    let bytes=decode_state(encoded)?;let ext=state_extension(p).ok_or("Plugin does not support native state")?;
+    let mut reader=StateReader{bytes:&bytes,pos:0};
+    let input=clap_istream{ctx:(&mut reader as *mut StateReader<'_>).cast(),read:Some(read_state)};
+    if !ext.load.ok_or("Missing state load")?(p,&input){return Err("Plugin rejected native state".into());}Ok(())
+}
+unsafe fn save_state(p:*const clap_plugin)->Result<Option<String>,String>{
+    let Some(ext)=state_extension(p)else{return Ok(None);};
+    let mut writer=StateWriter{bytes:Vec::new(),failed:false};let out=clap_ostream{ctx:(&mut writer as *mut StateWriter).cast(),write:Some(write_state)};
+    if !ext.save.ok_or("Missing state save")?(p,&out)||writer.failed{return Err("Plugin state save failed or exceeds 1 MiB".into());}
+    Ok(Some(STANDARD.encode(writer.bytes)))
+}
+unsafe fn latency(p:*const clap_plugin)->Result<usize,String>{
+    let ext=(*p).get_extension.ok_or("Missing plugin extension API")?;
+    let Some(l)=(ext(p,b"clap.latency\0".as_ptr().cast())as *const clap_plugin_latency).as_ref()else{return Ok(0);};
+    let n=l.get.ok_or("Missing latency getter")?(p)as usize;
+    if n>MAX_LATENCY{return Err("Plugin latency exceeds two seconds".into());}Ok(n)
+}
 unsafe fn validate_ports(p:*const clap_plugin)->Result<(),String>{
     let ext=(*p).get_extension.ok_or("Missing plugin extension API")?;
     let ports=(ext(p,b"clap.audio-ports\0".as_ptr().cast()) as *const clap_plugin_audio_ports).as_ref().ok_or("Plugin has no audio port extension")?;
@@ -141,14 +181,19 @@ unsafe fn validate_ports(p:*const clap_plugin)->Result<(),String>{
 pub unsafe fn process(path:&Path,index:u32,pcm:&[[i16;2]])->Result<Vec<[i16;2]>,String>{process_settings(path,index,pcm,None)}
 /// # Safety
 /// Execute trusted native code only in a separate worker.
-pub unsafe fn process_settings(path:&Path,index:u32,pcm:&[[i16;2]],settings:Option<&Settings>)->Result<Vec<[i16;2]>,String>{
+pub unsafe fn process_settings(path:&Path,index:u32,pcm:&[[i16;2]],settings:Option<&Settings>)->Result<Vec<[i16;2]>,String>{Ok(render_with_state(path,index,pcm,settings,false)?.0)}
+/// # Safety
+/// Execute trusted native code only in a separate worker. Optional state is captured after processing has stopped.
+pub unsafe fn render_with_state(path:&Path,index:u32,pcm:&[[i16;2]],settings:Option<&Settings>,capture_state:bool)->Result<(Vec<[i16;2]>,Option<String>),String>{
     if pcm.is_empty()||pcm.len()>super::media::MAX_AUDIO_FRAMES{return Err("Invalid clip duration".into());}
     let entry=Entry::open(path)?;
     let factory=entry.factory()?;
     let descriptor=list(factory)?.into_iter().find(|d|d.index==index).ok_or("Plugin index unavailable")?;
     let mut requests=Requests{restart:AtomicBool::new(false),callback:AtomicBool::new(false)};
     let host=host_for(&mut requests);let mut instance=instance_for(factory,&host,&descriptor.id)?;
-    let p=instance.raw;let raw=&*p;validate_ports(p)?;
+    let p=instance.raw;let raw=&*p;
+    if let Some(s)=settings{s.validate()?;if s.plugin_id!=descriptor.id{return Err("Preset belongs to a different plugin ID".into());}if let Some(state)=&s.native_state{load_state(p,state)?;}}
+    validate_ports(p)?;
     let mut parameter_events=Vec::new();
     if let Some(s)=settings{
         s.validate()?;if s.plugin_id!=descriptor.id{return Err("Preset belongs to a different plugin ID".into());}
@@ -162,6 +207,7 @@ pub unsafe fn process_settings(path:&Path,index:u32,pcm:&[[i16;2]],settings:Opti
     if raw.deactivate.is_none()||raw.stop_processing.is_none(){return Err("Incomplete processing lifecycle".into());}
     if !raw.activate.ok_or("Missing activate")?(p,super::RATE as f64,1,BLOCK as u32){return Err("Plugin activation failed".into());}
     instance.active=true;
+    let delay=latency(p)?;
     if !raw.start_processing.ok_or("Missing start processing")?(p){return Err("Plugin start failed".into());}
     instance.started=true;
     let run=raw.process.ok_or("Missing process callback")?;
@@ -169,27 +215,33 @@ pub unsafe fn process_settings(path:&Path,index:u32,pcm:&[[i16;2]],settings:Opti
     let out_events=clap_output_events{ctx:ptr::null_mut(),try_push:Some(event_push)};
     let mut output=Vec::with_capacity(pcm.len());
     let mut input=[[0.0f32;BLOCK];2];let mut result=[[0.0f32;BLOCK];2];
-    for (i,chunk) in pcm.chunks(BLOCK).enumerate(){
+    let total=pcm.len()+delay;
+    for start in (0..total).step_by(BLOCK){
+        let count=(total-start).min(BLOCK);
         if requests.restart.load(Ordering::Acquire){return Err("Plugin requested an unsupported restart".into());}
         if requests.callback.swap(false,Ordering::AcqRel){if let Some(f)=raw.on_main_thread{f(p);}}
-        for ch in 0..2{input[ch].fill(0.);result[ch].fill(0.);for (j,x) in chunk.iter().enumerate(){input[ch][j]=x[ch]as f32/32768.;}}
+        for ch in 0..2{input[ch].fill(0.);result[ch].fill(0.);for j in 0..count{if let Some(x)=pcm.get(start+j){input[ch][j]=x[ch]as f32/32768.;}}}
         let mut input_ptrs=[input[0].as_mut_ptr(),input[1].as_mut_ptr()];
         let mut output_ptrs=[result[0].as_mut_ptr(),result[1].as_mut_ptr()];
         let input_buffer=clap_audio_buffer{data32:input_ptrs.as_mut_ptr(),data64:ptr::null_mut(),channel_count:2,latency:0,constant_mask:0};
         let mut output_buffer=clap_audio_buffer{data32:output_ptrs.as_mut_ptr(),data64:ptr::null_mut(),channel_count:2,latency:0,constant_mask:0};
-        events.ctx=if i==0{(&mut parameter_events as *mut Vec<clap_event_param_value>).cast()}else{ptr::null_mut()};
-        let block=clap_process{steady_time:(i*BLOCK)as i64,frames_count:chunk.len()as u32,transport:ptr::null(),
+        events.ctx=if start==0{(&mut parameter_events as *mut Vec<clap_event_param_value>).cast()}else{ptr::null_mut()};
+        let block=clap_process{steady_time:start as i64,frames_count:count as u32,transport:ptr::null(),
             audio_inputs:&input_buffer,audio_outputs:&mut output_buffer,audio_inputs_count:1,audio_outputs_count:1,in_events:&events,out_events:&out_events};
         let status=run(p,&block);
         if status==CLAP_PROCESS_ERROR{return Err("Plugin processing failed".into());}
-        for j in 0..chunk.len(){let mut frame=[0i16;2];for ch in 0..2{
+        for j in 0..count{if start+j<delay{continue;}let dry=pcm[start+j-delay];let mut frame=[0i16;2];for ch in 0..2{
             let k=if output_buffer.constant_mask&(1u64<<ch)!=0{0}else{j};
             let v=result[ch][k];if !v.is_finite(){return Err("Plugin emitted non-finite audio".into());}
-            let mixed=v*wet+input[ch][j]*(1.-wet);frame[ch]=(mixed.clamp(-1.,32767./32768.)*32768.).round()as i16;
+            let mixed=v*wet+dry[ch]as f32/32768.*(1.-wet);frame[ch]=(mixed.clamp(-1.,32767./32768.)*32768.).round()as i16;
         }output.push(frame);}
     }
     if requests.restart.load(Ordering::Acquire){return Err("Plugin requested an unsupported restart".into());}
-    drop(instance);Ok(output)
+    if latency(p)?!=delay{return Err("Plugin latency changed during render".into());}
+    raw.stop_processing.unwrap()(p);instance.started=false;
+    raw.deactivate.unwrap()(p);instance.active=false;
+    let state=if capture_state{save_state(p)?}else{None};
+    drop(instance);Ok((output,state))
 }
 pub fn write_pcm(path:&Path,pcm:&[[i16;2]])->Result<(),String>{
     use std::io::Write;

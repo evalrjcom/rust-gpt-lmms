@@ -56,3 +56,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC7 parameter milestone
 - RC6 Windows and Linux CI and publication succeeded. RC7 adds offline CLAP parameter enumeration, range validation, parameter events, dry/wet blend and path-free reusable presets. Opaque plugin state, latency/tail handling, real-time inserts, VST3 and physical hardware validation remain open.
+
+## RC8 native state and latency
+- Offline CLAP state stream save/load, bounded path-free preset embedding and fixed latency compensation. Native plugin state is loaded only after explicit selection and trust approval. Fixture uses seven samples of latency and tests state recall and exact alignment. Dynamic latency, effect tails, live inserts/instruments and VST3 remain open.

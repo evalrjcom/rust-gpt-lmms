@@ -119,7 +119,7 @@ fn main() {
     let mut master = HorValueSlider::new(1007,12,100,30,""); master.set_range(0.,1.); master.set_step(0.01,1); master.set_value(0.75);
     master.set_callback(move |w| s.send(Msg::Master(w.value() as f32)));
 
-    let mut view = Choice::new(12,48,150,27,""); view.add_choice("Arrange / Piano|Session clips|Mixer"); view.set_value(0);
+    let mut view = Choice::new(12,48,150,27,""); view.add_choice("Arrange - Piano|Session clips|Mixer"); view.set_value(0);
     let vs=state.clone(); view.set_callback(move |w| { vs.borrow_mut().view=w.value().max(0) as usize; });
     let _pattern_label=frame(173,48,67,27,"Pattern");
     let mut pattern=Choice::new(242,48,82,27,""); pattern.add_choice("A|B|C|D"); pattern.set_value(0);

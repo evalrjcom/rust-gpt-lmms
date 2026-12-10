@@ -30,3 +30,12 @@ RC28: independent GUI qualification attempts actual native window creation, even
 RC29 requires every named Linux plugin/format editor to pass automated lifecycle and preset processing before publication. This still does not validate physical audio/MIDI or actual Windows native GUI interactions.
 
 RC30 adds the same independent plugin lifecycle checks on Windows CI as Linux CI. Use the packaged `qualification/plugins.json` to verify the actual per-platform results. Do not substitute CI GUI lifecycle for manual native-editor gestures, physical audio and MIDI, long-duration real-time playback, or clean-machine installation. Record actual observations against the tested commit and package hash.
+
+### Package-bound acceptance records
+Use Python 3 and the trusted release's SHA256SUMS.txt, package archive and full commit from GitHub. From the checkout containing scripts/hardware_acceptance.py, run (replace the package path and commit as needed):
+
+```sh
+python scripts/hardware_acceptance.py --platform windows --package rust-gpt-lmms-windows-x64.zip --checksums SHA256SUMS.txt --commit 1ba6126d3c0da7c952cdfe04896f132f7c38655f --prepare windows-acceptance.json
+```
+
+For Linux use --platform linux and rust-gpt-lmms-linux-x64.tar.gz. Perform all physical tests above, fill the environment and actual observations, attach evidence references, and attest physical testing only when performed. Change --prepare to --check for the completed report. A failed or untested gate is rejected. Submit both reports and evidence to issue #2. The script verifies package/binary hashes, commit and automated qualification flags, plus completeness of the human record; it does not independently verify human claims or authorize a stable release.

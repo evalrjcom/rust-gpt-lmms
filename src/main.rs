@@ -1,8 +1,9 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 use fltk::{app, button::{Button, CheckButton}, dialog, draw, enums::{Align, Color, Event, Font, FrameType}, frame::Frame, menu::Choice, prelude::*, valuator::{HorValueSlider, ValueInput}, window::Window};
-use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
+mod devices;
+use rodio::{buffer::SamplesBuffer, OutputStream, OutputStreamHandle, Sink, Source};
 use rust_gpt_lmms::{Project, Voice, Mode, TRACKS, STEPS, BARS, PATTERNS, PITCHES, LOW_NOTE, RATE, LiveSequencer, export_wav, media::{AudioClip, export_stems}};
-use std::{cell::RefCell, rc::Rc, path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}, time::Duration};
+use std::{collections::HashMap, cell::RefCell, rc::Rc, path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}, time::Duration};
 
 const BG: u32 = 0x171c25;
 const PANEL: u32 = 0x232b38;
@@ -17,11 +18,11 @@ fn text(s: &str,x: i32,y: i32,w: i32,h: i32,col: u32) {
     draw::draw_text2(s,x,y,w,h,Align::Left | Align::Inside);
 }
 #[derive(Clone, Copy)]
-enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems }
+enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8) }
 struct State {
     p: Project, selected: usize, playhead: Arc<AtomicUsize>,
     undo: Vec<Project>, redo: Vec<Project>,
-    view: usize, note_length: u8, velocity: u8, meters: Arc<[AtomicUsize; TRACKS]>, active: Arc<[AtomicUsize; TRACKS]>,
+    view: usize, note_length: u8, velocity: u8, midi_record: bool, key:usize, recording:bool, meters: Arc<[AtomicUsize; TRACKS]>, active: Arc<[AtomicUsize; TRACKS]>,
 }
 type SharedProject = Arc<Mutex<(u64, Project)>>;
 struct LiveSource {
@@ -59,13 +60,20 @@ impl Source for LiveSource {
     fn sample_rate(&self) -> u32 { RATE }
     fn total_duration(&self) -> Option<Duration> { None }
 }
-struct Audio { _stream: OutputStream, handle: OutputStreamHandle, sink: Option<Sink> }
+struct Audio { _stream: OutputStream, handle: OutputStreamHandle, sink: Option<Sink>, notes: HashMap<u8,Sink>, bend:f32, modulation:f32 }
 impl Audio {
     fn new() -> Result<Self,String> {
         let (stream,handle) = OutputStream::try_default().map_err(|e| e.to_string())?;
-        Ok(Self { _stream: stream, handle, sink: None })
+        Ok(Self { _stream: stream, handle, sink: None, notes:HashMap::new(),bend:1.,modulation:0. })
     }
-    fn stop(&mut self) { if let Some(s) = self.sink.take() { s.stop(); } }
+    fn stop(&mut self) { if let Some(s) = self.sink.take() { s.stop(); } for (_,s) in self.notes.drain(){s.stop();} }
+    fn audition(&mut self,t:&rust_gpt_lmms::Track,pitch:u8,velocity:u8)->Result<(),String>{
+        if let Some(s)=self.notes.remove(&pitch){s.stop();}
+        if velocity==0{return Ok(());}if self.notes.len()>=24 {if let Some(k)=self.notes.keys().next().copied(){if let Some(s)=self.notes.remove(&k){s.stop();}}}
+        let s=Sink::try_new(&self.handle).map_err(|e|e.to_string())?;
+        s.set_speed(self.bend);s.set_volume(1.-self.modulation*0.25);
+        s.append(SamplesBuffer::new(2,RATE,rust_gpt_lmms::audition(t.voice,pitch,velocity,t.synth)));self.notes.insert(pitch,s);Ok(())
+    }
     fn play(&mut self, shared: SharedProject, mode: Mode, looping: bool, meters: Arc<[AtomicUsize; TRACKS]>, active: Arc<[AtomicUsize; TRACKS]>) -> Result<Arc<AtomicUsize>,String> {
         let (revision, project) = shared.lock().map_err(|_| "Project lock poisoned".to_string())?.clone();
         let engine = LiveSequencer::new(project, mode, looping)?;
@@ -96,10 +104,12 @@ fn main() {
     let application = app::App::default().with_scheme(app::Scheme::Gtk);
     app::background(23,28,37); app::foreground(228,235,244); app::background2(35,43,56);
     let (s,r) = app::channel::<Msg>();
-    let state = Rc::new(RefCell::new(State { p: Project::demo(), selected: 0, playhead: Arc::new(AtomicUsize::new(0)), undo: Vec::new(), redo: Vec::new(), view: 0, note_length: 1, velocity: 100, meters: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))), active: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))) }));
+    let state = Rc::new(RefCell::new(State { p: Project::demo(), selected: 0, playhead: Arc::new(AtomicUsize::new(0)), undo: Vec::new(), redo: Vec::new(), view: 0, note_length: 1, velocity: 100, midi_record:false,key:0,recording:false, meters: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))), active: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))) }));
     let shared = Arc::new(Mutex::new((0_u64, Project::demo())));
     let mut audio = Audio::new().ok();
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — Hybrid Workstation 0.4");
+    let mut capture:Option<(usize,devices::Capture)>=None;
+    let mut midi_input:Option<midir::MidiInputConnection<()>>=None;
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — Hybrid Workstation 0.5");
     win.set_color(c(BG));
     let _new = button(12,12,62,"New",s,Msg::New);
     let _demo = button(80,12,68,"Demo",s,Msg::Demo);
@@ -119,7 +129,7 @@ fn main() {
     let mut master = HorValueSlider::new(1007,12,100,30,""); master.set_range(0.,1.); master.set_step(0.01,1); master.set_value(0.75);
     master.set_callback(move |w| s.send(Msg::Master(w.value() as f32)));
 
-    let mut view = Choice::new(12,48,150,27,""); view.add_choice("Arrange - Piano|Session clips|Mixer|Audio editor|Instrument FX"); view.set_value(0);
+    let mut view = Choice::new(12,48,150,27,""); view.add_choice("Arrange - Piano|Session clips|Mixer|Audio editor|Instrument FX|MIDI - Record - Compose"); view.set_value(0);
     let vs=state.clone(); view.set_callback(move |w| { vs.borrow_mut().view=w.value().max(0) as usize; });
     let _pattern_label=frame(173,48,67,27,"Pattern");
     let mut pattern=Choice::new(242,48,82,27,""); pattern.add_choice("A|B|C|D"); pattern.set_value(0);
@@ -145,6 +155,21 @@ fn main() {
         let p=&model.p;
         let position=model.playhead.load(Ordering::Relaxed).checked_sub(1);
         rect(x,y,f.w(),f.h(),BG);
+        if model.view==5 {
+            rect(x,y,1096,34,PANEL);text("MIDI  •  RECORDING  •  COMPOSITION",x+10,y,1076,34,TEXT);
+            let labels=["Import MIDI","Export MIDI","Connect MIDI input",if model.midi_record{"MIDI capture ON"}else{"MIDI capture OFF"},if model.recording{"Stop recording"}else{"Record microphone"}];
+            for (i,n) in labels.into_iter().enumerate(){let xx=x+10+i as i32*215;rect(xx,y+50,205,48,if (i==3&&model.midi_record)||(i==4&&model.recording){0x8b5345}else{PANEL});text(n,xx+10,y+50,190,48,TEXT);}
+            text("MIDI import: first bar, selected pattern and melodic channel. Recording: default microphone, max 30 seconds.",x+10,y+110,1070,28,TEXT);
+            text("Generate new eight-bar song (replaces current project; Undo restores it). Choose key, then style.",x+10,y+160,1070,30,TEXT);
+            let names=["C","C#","D","Eb","E","F","F#","G","Ab","A","Bb","B"];
+            for (i,n) in names.iter().enumerate(){let xx=x+10+i as i32*80;rect(xx,y+200,74,34,if model.key==i{0x35634f}else{LINE});text(n,xx+20,y+200,50,34,TEXT);}
+            for(i,n)in ["Pop I-V-vi-IV","Chill minor","Dance minor"].into_iter().enumerate(){let xx=x+10+i as i32*240;rect(xx,y+250,230,48,0x365273);text(n,xx+10,y+250,220,48,TEXT);}
+            let pat=p.tracks[model.selected].pattern(p.preview as usize);
+            text(&format!("Selected track {}  |  Chord at first beat: {}",model.selected+1,rust_gpt_lmms::compose::chord(&pat,0)),x+10,y+320,1070,30,TEXT);
+            text("VIRTUAL KEYBOARD  •  Click to audition selected instrument",x+10,y+365,1070,30,TEXT);
+            for row in 0..PITCHES{let pitch=LOW_NOTE+row as u8;let xx=x+10+row as i32*44;let black=matches!(pitch%12,1|3|6|8|10);rect(xx,y+400,42,120,if black{0x303a47}else{0xd9e1e9});text(&format!("{}{}",names[(pitch%12)as usize],pitch/12-1),xx+4,y+480,39,30,if black{TEXT}else{BG});}
+            return;
+        }
         if model.view==3 {
             rect(x,y,1096,34,PANEL);text("AUDIO EDITOR  •  Select track below; import WAV; click timeline to place  •  Song mode plays audio clips",x+10,y,1076,34,TEXT);
             for i in 0..TRACKS {let yy=y+45+i as i32*44;let t=&p.tracks[i];
@@ -259,9 +284,19 @@ fn main() {
     });
     let hs=state.clone();
     let mut drag: Option<(usize,usize,usize)> = None;
+    let mut key_down:Option<u8>=None;
     editor.handle(move |f,e| {
         let x=app::event_x()-f.x(); let y=app::event_y()-f.y();
         let view=hs.borrow().view;
+        if view==5 {
+            if e==Event::Released{if let Some(k)=key_down.take(){s.send(Msg::Audition(k,0));}return true;}
+            if e!=Event::Push{return false;}
+            if (10..1085).contains(&x)&&(50..98).contains(&y){match (x-10)/215{0=>s.send(Msg::ImportMidi),1=>s.send(Msg::ExportMidi),2=>s.send(Msg::MidiConnect),3=>s.send(Msg::MidiRecord),4=>s.send(Msg::Capture),_=>{}}}
+            else if (10..970).contains(&x)&&(200..234).contains(&y){s.send(Msg::Key(((x-10)/80)as usize));}
+            else if (10..730).contains(&x)&&(250..298).contains(&y){s.send(Msg::Generate(((x-10)/240)as usize));}
+            else if (10..1066).contains(&x)&&(400..520).contains(&y){let k=LOW_NOTE+((x-10)/44)as u8;key_down=Some(k);s.send(Msg::Audition(k,100));}
+            return true;
+        }
         if view==3 {
             if e!=Event::Push{return false;}
             if (45..397).contains(&y) {let t=((y-45)/44)as usize;s.send(Msg::Select(t));if (180..1084).contains(&x){s.send(Msg::AudioBar(((x-180)/113)as usize));}}
@@ -365,12 +400,13 @@ fn main() {
             match m {
                 Msg::New | Msg::Demo => {
                     if let Some(a)=audio.as_mut() {a.stop();}
+                    capture.take();st.recording=false;
                     st.p=if matches!(m,Msg::Demo) {Project::demo()} else {Project::default()};
                     st.selected=0; st.playhead.store(0,Ordering::Relaxed); st.undo.clear(); st.redo.clear(); status.set_label("Project ready");
                 }
                 Msg::Open => if let Some(path)=file(false,"*.rgm") {
                     match Project::load(&path) {
-                        Ok(p)=>{ if let Some(a)=audio.as_mut(){a.stop();} st.p=p; st.selected=0; st.playhead.store(0,Ordering::Relaxed); st.undo.clear(); st.redo.clear(); status.set_label("Project loaded"); }
+                        Ok(p)=>{ if let Some(a)=audio.as_mut(){a.stop();} capture.take();st.recording=false; st.p=p; st.selected=0; st.playhead.store(0,Ordering::Relaxed); st.undo.clear(); st.redo.clear(); status.set_label("Project loaded"); }
                         Err(e)=>status.set_label(&format!("Open failed: {e}")),
                     }
                 },
@@ -380,6 +416,28 @@ fn main() {
                 Msg::Export => if let Some(path)=file(true,"*.wav") {
                     status.set_label(&match export_wav(&with_ext(path,"wav"),&st.p,current_mode) {Ok(())=>"Stereo WAV exported".into(),Err(e)=>format!("Export failed: {e}")});
                 },
+                Msg::ImportMidi=>if let Some(path)=file(false,"*.mid"){match rust_gpt_lmms::midi::import_pattern(&path){Ok((p,r))=>{if r.notes>0{st.p.tracks[t].set_pattern(slot,p);if st.p.tracks[t].voice.drum(){st.p.tracks[t].voice=Voice::Sine;}dirty=true;status.set_label(&format!("Imported {} notes; {} outside grid",r.notes,r.ignored));}else{status.set_label("No melodic notes in first bar and pitch range");}},Err(e)=>status.set_label(&format!("MIDI import failed: {e}"))}},
+                Msg::ExportMidi=>if let Some(path)=file(true,"*.mid"){status.set_label(&match rust_gpt_lmms::midi::export(&with_ext(path,"mid"),&st.p,current_mode){Ok(())=>"MIDI file exported".into(),Err(e)=>format!("MIDI export failed: {e}")});},
+                Msg::MidiConnect=>{
+                    if midi_input.take().is_some(){status.set_label("MIDI disconnected");}
+                    else{let result=(||->Result<_,String>{let mut input=midir::MidiInput::new("Rust GPT LMMS").map_err(|e|e.to_string())?;input.ignore(midir::Ignore::None);let ports=input.ports();let port=ports.first().ok_or("No MIDI input ports")?;let name=input.port_name(port).map_err(|e|e.to_string())?;let connection=input.connect(port,"Rust GPT LMMS input",move|_,bytes,_|{if bytes.len()>=3{s.send(Msg::Midi(bytes[0],bytes[1],bytes[2]));}},()).map_err(|e|e.to_string())?;Ok((connection,name))})();
+                    match result{Ok((c,name))=>{midi_input=Some(c);status.set_label(&format!("MIDI connected: {name}"));},Err(e)=>status.set_label(&format!("MIDI: {e}"))}}
+                }
+                Msg::MidiRecord=>{st.midi_record=!st.midi_record;status.set_label(if st.midi_record{"MIDI note capture armed"}else{"MIDI note capture off"});}
+                Msg::Midi(status_byte,d1,d2)=>{
+                    let kind=status_byte&0xf0;
+                    if kind==0x90||kind==0x80 {
+                        let v=if kind==0x80{0}else{d2};
+                        if audio.is_none(){audio=Audio::new().ok();}
+                        if let Some(a)=audio.as_mut(){let _=a.audition(&st.p.tracks[t],d1,v);}
+                        if st.midi_record&&v>0&&d1>=LOW_NOTE&&d1<LOW_NOTE+PITCHES as u8&&!st.p.tracks[t].voice.drum(){let row=(d1-LOW_NOTE)as usize;let step=st.playhead.load(Ordering::Relaxed).saturating_sub(1)%STEPS;let mut p=st.p.tracks[t].pattern(slot);p.notes[row][step]=true;p.velocities[row][step]=v;p.lengths[row][step]=nl.min((STEPS-step)as u8);st.p.tracks[t].set_pattern(slot,p);dirty=true;}
+                    }else if kind==0xe0{if let Some(a)=audio.as_mut(){let value=((d2 as u16)<<7)|d1 as u16;a.bend=2.0_f32.powf((value as f32-8192.)/8192.*2./12.);for sink in a.notes.values(){sink.set_speed(a.bend);}}}
+                    else if kind==0xb0&&d1==1{if let Some(a)=audio.as_mut(){a.modulation=d2 as f32/127.;for sink in a.notes.values(){sink.set_volume(1.-a.modulation*0.25);}}}
+                }
+                Msg::Audition(k,v)=>{if audio.is_none(){audio=Audio::new().ok();}if let Some(a)=audio.as_mut(){if let Err(e)=a.audition(&st.p.tracks[t],k,v){status.set_label(&e);}}}
+                Msg::Capture=>{if let Some((track,c))=capture.take(){st.recording=false;match c.finish(0){Ok(clip)=>{st.p.tracks[track].audio=Some(clip);st.selected=track;dirty=true;},Err(e)=>status.set_label(&format!("Recording failed: {e}"))}}else{match devices::Capture::start(){Ok(c)=>{capture=Some((t,c));st.recording=true;status.set_label("Recording default microphone (30s max); click Stop recording");},Err(e)=>status.set_label(&format!("Recording failed: {e}"))}}}
+                Msg::Key(k)=>st.key=k,
+                Msg::Generate(style)=>{if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);st.p=rust_gpt_lmms::compose::generate(style,st.key);dirty=true;}
                 Msg::ImportAudio=>if let Some(path)=file(false,"*.wav"){match AudioClip::import(&path,0){Ok(a)=>{st.p.tracks[t].audio=Some(a);dirty=true;},Err(e)=>status.set_label(&format!("Import failed: {e}"))}},
                 Msg::RemoveAudio=>{dirty=st.p.tracks[t].audio.take().is_some();}
                 Msg::AudioBar(b)=>if let Some(a)=st.p.tracks[t].audio.as_mut(){a.start_bar=b as u8;dirty=true;},

@@ -2,6 +2,8 @@
 use serde::{Deserialize, Serialize};
 use std::{f32::consts::TAU, path::Path};
 pub mod media;
+pub mod midi;
+pub mod compose;
 
 pub const TRACKS: usize = 8;
 pub const STEPS: usize = 16;
@@ -141,8 +143,13 @@ impl Project {
     }
     pub fn save(&self, path: &Path) -> Result<(), String> {
         self.validate()?;
-        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, json).map_err(|e| e.to_string())
+        use std::io::Write;
+        let dir=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
+        let mut tmp=tempfile::NamedTempFile::new_in(dir).map_err(|e|e.to_string())?;
+        { let mut w=std::io::BufWriter::new(tmp.as_file_mut());serde_json::to_writer(&mut w,self).map_err(|e|e.to_string())?;w.flush().map_err(|e|e.to_string())?; }
+        if tmp.as_file().metadata().map_err(|e|e.to_string())?.len()>160*1024*1024{return Err("Project exceeds 160 MiB".into());}
+        tmp.as_file().sync_all().map_err(|e|e.to_string())?;
+        tmp.persist(path).map_err(|e|e.to_string())?;Ok(())
     }
     pub fn load(path: &Path) -> Result<Self, String> {
         let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -491,4 +498,13 @@ mod hybrid_tests {
         let quiet = render(&p, Mode::Pattern).unwrap();
         assert!(quiet[1000].abs() < long[1000].abs());
     }
+}
+
+// Short audition buffer for keyboard and MIDI input; independent of song transport.
+pub fn audition(voice:Voice,pitch:u8,velocity:u8,synth:media::SynthSettings)->Vec<f32>{
+    let gate=if voice.drum(){0.25}else{1.5};let duration=if voice.drum(){0.32}else{gate+synth.release};
+    let mut out=Vec::with_capacity((duration*RATE as f32)as usize*2);let mut seed=1+pitch as u32;let mut filter=0.;
+    for i in 0..(duration*RATE as f32)as usize {let x=hit(voice,pitch,i as f32/RATE as f32,gate,&mut seed,synth)*velocity as f32/127.*0.55;
+        let a=if synth.cutoff>=0.999{1.}else{0.004+synth.cutoff*synth.cutoff*0.7};filter+=a*(x-filter);out.extend([filter,filter]);}
+    out
 }

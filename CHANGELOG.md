@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0 — MIDI, recording, composition
+- Standard MIDI import/export, default MIDI input, note audition and quantized capture.
+- Pitch bend and CC1 audition control; on-screen keyboard.
+- Bounded default-microphone capture to embedded WAV-compatible PCM.
+- Three chord progression and accompaniment templates, chord identification.
+- Temporary-file project saving and three new regression tests.
+
+
 ## 0.4.0 — audio media and instrument FX
 - Embedded WAV clips, resampling, waveform editor, bar placement, trim and fades.
 - One-shot sample instrument, editable ADSR, low-pass and stereo delay.

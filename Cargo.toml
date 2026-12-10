@@ -1,12 +1,12 @@
 [package]
 name = "rust-gpt-lmms"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Independent LMMS-inspired music workstation"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:fltk", "dep:fltk-sys", "dep:rodio"]
+desktop = ["dep:fltk", "dep:fltk-sys", "dep:rodio", "dep:cpal", "dep:midir"]
 
 [dependencies]
 fltk = { version = "=1.4.36", optional = true }
@@ -15,6 +15,10 @@ rodio = { version = "=0.17.3", default-features = false, optional = true }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 hound = "3.5"
+midly = { version = "0.5.3", default-features = false, features = ["std"] }
+cpal = { version = "0.15.3", optional = true }
+midir = { version = "0.10", optional = true }
+tempfile = "3"
 
 [[bin]]
 name = "rust-gpt-lmms"

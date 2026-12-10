@@ -120,8 +120,8 @@ fn main() {
     let mut unsaved=false;
     let mut initial=Project::demo();
     if let Some(p)=recovery.as_deref().filter(|p|p.is_file()){
-        match dialog::choice2_default("An automatic recovery snapshot was found.","Keep for later","Discard","Recover"){
-            Some(1)=>remove_recovery(Some(p)),Some(2)=>match Project::load(p){Ok(v)=>{initial=v;unsaved=true;},Err(e)=>dialog::alert_default(&format!("Recovery could not load: {e}"))},_=>{}
+        match dialog::choice2_default("An automatic recovery snapshot was found.","Exit","Discard","Recover"){
+            Some(1)=>remove_recovery(Some(p)),Some(2)=>match Project::load(p){Ok(v)=>{initial=v;unsaved=true;},Err(e)=>{dialog::alert_default(&format!("Recovery could not load: {e}. Snapshot retained."));return;}},_=>return
         }
     }
     let initial_snapshot=ProjectSnapshot::new(initial.clone()).expect("valid initial project");
@@ -488,7 +488,7 @@ fn main() {
             let mut st=state.borrow_mut();
             if matches!(m,Msg::Quit|Msg::New|Msg::Demo|Msg::Open)&&!confirm_replace(&st.p,unsaved,st.recording){continue;}
             if matches!(m,Msg::Quit){remove_recovery(recovery.as_deref());app::quit();return;}
-            if matches!(m,Msg::Autosave){if unsaved{if let (Some(path),Ok(p))=(recovery.as_deref(),shared.lock()){if saved_revision!=Some(p.0){let result=std::fs::create_dir_all(path.parent().unwrap()).map_err(|e|e.to_string()).and_then(|_|p.1.project().save(path));match result{Ok(())=>saved_revision=Some(p.0),Err(e)=>status.set_label(&format!("Recovery save failed: {e}"))}}}}continue;}
+            if matches!(m,Msg::Autosave){if unsaved{if let (Some(path),Some(p))=(recovery.as_deref(),shared.lock().ok().map(|v|v.clone())){if saved_revision!=Some(p.0){let result=std::fs::create_dir_all(path.parent().unwrap()).map_err(|e|e.to_string()).and_then(|_|p.1.project().save(path));match result{Ok(())=>saved_revision=Some(p.0),Err(e)=>status.set_label(&format!("Recovery save failed: {e}"))}}}}continue;}
             if let Msg::Smoke(n)=m{if n>=9{drop(st);app::quit();return;}st.view=n;st.track_page=n%2;st.pitch_page=n%3;drop(st);editor.redraw();continue;}
             let t=st.selected;
             let slot=st.p.preview as usize; let nl=st.note_length; let nv=st.velocity;let aslot=st.audio_slot;

@@ -104,7 +104,7 @@ pub unsafe fn process(path:&Path,index:u32,pcm:&[[i16;2]])->Result<Vec<[i16;2]>,
         get_extension:Some(extension),request_restart:Some(restart),request_process:Some(request_process),request_callback:Some(callback)};
     let p=factory.create_plugin.ok_or("Missing factory create")?(factory,&host,id.as_ptr());
     let raw=p.as_ref().ok_or("Plugin creation failed")?;
-    if raw.destroy.is_none(){return Err("Missing plugin destroy")};
+    if raw.destroy.is_none(){return Err("Missing plugin destroy".into())};
     let mut instance=Instance{raw:p,active:false,started:false};
     let init=raw.init.ok_or("Missing plugin init")?;
     if !init(p){return Err("Plugin init failed".into());}

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0 — audio media and instrument FX
+- Embedded WAV clips, resampling, waveform editor, bar placement, trim and fades.
+- One-shot sample instrument, editable ADSR, low-pass and stereo delay.
+- Individual channel stem export; channel-summed peak meters.
+- Four audio and synthesis regression tests; backward-compatible project defaults.
+
+
 ## 0.3.1 — GUI hotfix
 - Corrected the FLTK view selector label so arrangement, session and mixer are three flat choices.
 - Validated session playback and peak meters in a Linux virtual desktop using a virtual audio output.

@@ -1,7 +1,7 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 use fltk::{app, button::{Button, CheckButton}, dialog, draw, enums::{Align, Color, Event, Font, FrameType}, frame::Frame, menu::Choice, prelude::*, valuator::{HorValueSlider, ValueInput}, window::Window};
 use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
-use rust_gpt_lmms::{Project, Voice, Mode, TRACKS, STEPS, BARS, PATTERNS, PITCHES, LOW_NOTE, RATE, LiveSequencer, export_wav};
+use rust_gpt_lmms::{Project, Voice, Mode, TRACKS, STEPS, BARS, PATTERNS, PITCHES, LOW_NOTE, RATE, LiveSequencer, export_wav, media::{AudioClip, export_stems}};
 use std::{cell::RefCell, rc::Rc, path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}, time::Duration};
 
 const BG: u32 = 0x171c25;
@@ -17,7 +17,7 @@ fn text(s: &str,x: i32,y: i32,w: i32,h: i32,col: u32) {
     draw::draw_text2(s,x,y,w,h,Align::Left | Align::Inside);
 }
 #[derive(Clone, Copy)]
-enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize) }
+enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems }
 struct State {
     p: Project, selected: usize, playhead: Arc<AtomicUsize>,
     undo: Vec<Project>, redo: Vec<Project>,
@@ -99,7 +99,7 @@ fn main() {
     let state = Rc::new(RefCell::new(State { p: Project::demo(), selected: 0, playhead: Arc::new(AtomicUsize::new(0)), undo: Vec::new(), redo: Vec::new(), view: 0, note_length: 1, velocity: 100, meters: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))), active: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))) }));
     let shared = Arc::new(Mutex::new((0_u64, Project::demo())));
     let mut audio = Audio::new().ok();
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — Hybrid Workstation 0.3");
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — Hybrid Workstation 0.4");
     win.set_color(c(BG));
     let _new = button(12,12,62,"New",s,Msg::New);
     let _demo = button(80,12,68,"Demo",s,Msg::Demo);
@@ -119,7 +119,7 @@ fn main() {
     let mut master = HorValueSlider::new(1007,12,100,30,""); master.set_range(0.,1.); master.set_step(0.01,1); master.set_value(0.75);
     master.set_callback(move |w| s.send(Msg::Master(w.value() as f32)));
 
-    let mut view = Choice::new(12,48,150,27,""); view.add_choice("Arrange - Piano|Session clips|Mixer"); view.set_value(0);
+    let mut view = Choice::new(12,48,150,27,""); view.add_choice("Arrange - Piano|Session clips|Mixer|Audio editor|Instrument FX"); view.set_value(0);
     let vs=state.clone(); view.set_callback(move |w| { vs.borrow_mut().view=w.value().max(0) as usize; });
     let _pattern_label=frame(173,48,67,27,"Pattern");
     let mut pattern=Choice::new(242,48,82,27,""); pattern.add_choice("A|B|C|D"); pattern.set_value(0);
@@ -131,7 +131,9 @@ fn main() {
     let _vellabel=frame(613,48,65,27,"Velocity");
     let mut vel=ValueInput::new(680,48,58,27,""); vel.set_range(1.,127.); vel.set_step(1.,1); vel.set_value(100.);
     vel.set_callback(move |w| s.send(Msg::Velocity(w.value().round().clamp(1.,127.) as u8)));
-    let _hint=frame(750,48,350,27,"Left edit / drag   •   Right erase");
+    let _audio=button(748,46,105,"Import WAV",s,Msg::ImportAudio);
+    let _remove=button(858,46,105,"Remove WAV",s,Msg::RemoveAudio);
+    let _stems=button(968,46,136,"Export stems",s,Msg::Stems);
     // Three custom-drawn editors share the same bounded project model.
     let mut editor = Frame::new(12,100,1096,570,"");
     editor.set_frame(FrameType::NoBox);
@@ -143,6 +145,30 @@ fn main() {
         let p=&model.p;
         let position=model.playhead.load(Ordering::Relaxed).checked_sub(1);
         rect(x,y,f.w(),f.h(),BG);
+        if model.view==3 {
+            rect(x,y,1096,34,PANEL);text("AUDIO EDITOR  •  Select track below; import WAV; click timeline to place  •  Song mode plays audio clips",x+10,y,1076,34,TEXT);
+            for i in 0..TRACKS {let yy=y+45+i as i32*44;let t=&p.tracks[i];
+                rect(x+4,yy,172,40,if i==model.selected{0x35634f}else{PANEL});text(&format!("{:02} {}",i+1,t.voice.name()),x+10,yy,165,40,TEXT);
+                for b in 0..BARS {rect(x+180+b as i32*113,yy,110,40,LINE);text(&(b+1).to_string(),x+184+b as i32*113,yy,30,15,TEXT);}
+                if let Some(a)=&t.audio {let xx=x+180+a.start_bar as i32*113;let w=(((a.frames() as f64/RATE as f64)/(240.0/p.bpm as f64)*113.0) as i32).clamp(2,904-a.start_bar as i32*113);
+                    rect(xx,yy+2,w,36,0x356b73);
+                    for k in 0..w {let idx=a.trim_start+k as usize*a.frames()/w as usize;let h=(a.pcm[idx][0] as f32/32768.0).abs()*16.;rect(xx+k,yy+19-h as i32,1,(h*2.)as i32+1,GREEN);}
+                }
+            }
+            if let Some(a)=&p.tracks[model.selected].audio {
+                text(&format!("{}  •  {:.2}s  •  bar {}  •  {}",a.name,a.frames() as f64/RATE as f64,a.start_bar+1,if a.sampler{"Sampler"}else{"Arrangement"}),x+8,y+407,1080,25,TEXT);
+                let n=a.pcm.len() as f32;
+                for (j,label,v) in [(0,"Trim start",a.trim_start as f32/n),(1,"Trim end",a.trim_end as f32/n),(2,"Fade (0–2s)",a.fade as f32/2000.)] {let yy=y+440+j*32;text(label,x+10,yy,120,25,TEXT);rect(x+140,yy+8,700,10,LINE);rect(x+140,yy+8,(700.*v)as i32,10,BLUE);}
+                rect(x+865,y+445,212,45,if a.sampler{0x35634f}else{PANEL});text("Toggle sample instrument",x+875,y+445,200,45,TEXT);
+            }else{text("No audio on selected track. Choose Import WAV.",x+8,y+430,1000,30,TEXT);}
+            return;
+        }
+        if model.view==4 {
+            rect(x,y,1096,34,PANEL);text("INSTRUMENT AND FX  •  Select channel in arrangement or mixer  •  Click sliders",x+10,y,1076,34,TEXT);
+            let t=&p.tracks[model.selected];let a=t.synth;text(&format!("Track {} — {}",model.selected+1,t.voice.name()),x+15,y+48,1000,32,TEXT);
+            for (j,(label,value,max)) in [("Attack",a.attack,2.),("Decay",a.decay,2.),("Sustain",a.sustain,1.),("Release",a.release,2.),("Low-pass cutoff",a.cutoff,1.),("Delay mix",a.delay,1.)].into_iter().enumerate(){let yy=y+110+j as i32*65;text(label,x+15,yy,145,30,TEXT);rect(x+175,yy+10,780,12,LINE);rect(x+175,yy+10,(780.*value/max)as i32,12,GREEN);text(&format!("{:.3}",value),x+970,yy,90,30,TEXT);}
+            return;
+        }
         if model.view == 1 {
             rect(x,y,1096,34,PANEL); text("SESSION VIEW  •  Set transport to Session and Play  •  Launches quantize to next bar",x+10,y,1070,34,TEXT);
             for i in 0..TRACKS {
@@ -236,6 +262,18 @@ fn main() {
     editor.handle(move |f,e| {
         let x=app::event_x()-f.x(); let y=app::event_y()-f.y();
         let view=hs.borrow().view;
+        if view==3 {
+            if e!=Event::Push{return false;}
+            if (45..397).contains(&y) {let t=((y-45)/44)as usize;s.send(Msg::Select(t));if (180..1084).contains(&x){s.send(Msg::AudioBar(((x-180)/113)as usize));}}
+            else if (140..840).contains(&x)&&(440..536).contains(&y){let j=(y-440)/32;let v=(x-140)as f32/700.;s.send(if j==2{Msg::AudioFade((v*2000.)as u16)}else{Msg::AudioTrim(j==0,v)});}
+            else if (865..1077).contains(&x)&&(445..490).contains(&y){s.send(Msg::Sampler);}
+            return true;
+        }
+        if view==4 {
+            if !matches!(e,Event::Push|Event::Drag){return false;}
+            if (175..955).contains(&x)&&(110..500).contains(&y){let j=((y-110)/65)as usize;let v=(x-175)as f32/780.;s.send(Msg::Synth(j,v));}
+            return true;
+        }
         if view==1 {
             if e!=Event::Push {return false;}
             if (8..1088).contains(&x) && (85..397).contains(&y) {
@@ -342,6 +380,14 @@ fn main() {
                 Msg::Export => if let Some(path)=file(true,"*.wav") {
                     status.set_label(&match export_wav(&with_ext(path,"wav"),&st.p,current_mode) {Ok(())=>"Stereo WAV exported".into(),Err(e)=>format!("Export failed: {e}")});
                 },
+                Msg::ImportAudio=>if let Some(path)=file(false,"*.wav"){match AudioClip::import(&path,0){Ok(a)=>{st.p.tracks[t].audio=Some(a);dirty=true;},Err(e)=>status.set_label(&format!("Import failed: {e}"))}},
+                Msg::RemoveAudio=>{dirty=st.p.tracks[t].audio.take().is_some();}
+                Msg::AudioBar(b)=>if let Some(a)=st.p.tracks[t].audio.as_mut(){a.start_bar=b as u8;dirty=true;},
+                Msg::AudioTrim(begin,v)=>if let Some(a)=st.p.tracks[t].audio.as_mut(){let n=(a.pcm.len()as f32*v)as usize;if begin{a.trim_start=n.min(a.trim_end-1);}else{a.trim_end=n.clamp(a.trim_start+1,a.pcm.len());}dirty=true;},
+                Msg::AudioFade(v)=>if let Some(a)=st.p.tracks[t].audio.as_mut(){a.fade=v;dirty=true;},
+                Msg::Sampler=>if let Some(a)=st.p.tracks[t].audio.as_mut(){a.sampler=!a.sampler;dirty=true;},
+                Msg::Synth(i,v)=>{let a=&mut st.p.tracks[t].synth;match i{0=>a.attack=(v*2.).max(0.001),1=>a.decay=(v*2.).max(0.001),2=>a.sustain=v,3=>a.release=(v*2.).max(0.001),4=>a.cutoff=v,5=>a.delay=v,_=>{}}dirty=true;}
+                Msg::Stems=>{let mut d=dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseDir);d.show();let path=d.filename();if !path.as_os_str().is_empty(){status.set_label(&match export_stems(&path,&st.p,current_mode){Ok(v)=>format!("Exported {} stems",v.len()),Err(e)=>format!("Stem export failed: {e}")});}}
                 Msg::Play => {
                     if audio.is_none(){ audio=Audio::new().ok(); }
                     if let Some(a)=audio.as_mut() {

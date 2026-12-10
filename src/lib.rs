@@ -1,6 +1,7 @@
 //! Project model and offline audio engine; no GUI or audio-device dependency.
 use serde::{Deserialize, Serialize};
 use std::{f32::consts::TAU, path::Path};
+pub mod media;
 
 pub const TRACKS: usize = 8;
 pub const STEPS: usize = 16;
@@ -50,6 +51,8 @@ pub struct Track {
     #[serde(default)] pub lengths: [[u8; STEPS]; PITCHES],
     #[serde(default)] pub velocities: [[u8; STEPS]; PITCHES],
     #[serde(default)] pub clip_patterns: [u8; BARS],
+    #[serde(default)] pub audio: Option<media::AudioClip>,
+    #[serde(default)] pub synth: media::SynthSettings,
     pub gain: f32,
     pub pan: f32,
     pub mute: bool,
@@ -58,7 +61,7 @@ pub struct Track {
 impl Track {
     fn new(voice: Voice) -> Self {
         Self { voice, steps: [false; STEPS], notes: [[false; STEPS]; PITCHES],
-            bars: [false; BARS], extra: std::array::from_fn(|_| Pattern::default()), lengths: [[0; STEPS]; PITCHES], velocities: [[0; STEPS]; PITCHES], clip_patterns: [0; BARS], gain: 0.55, pan: 0.0, mute: false, solo: false }
+            bars: [false; BARS], extra: std::array::from_fn(|_| Pattern::default()), lengths: [[0; STEPS]; PITCHES], velocities: [[0; STEPS]; PITCHES], clip_patterns: [0; BARS], audio: None, synth: Default::default(), gain: 0.55, pan: 0.0, mute: false, solo: false }
     }
     pub fn pattern(&self, slot: usize) -> Pattern {
         if slot == 0 { Pattern { steps: self.steps, notes: self.notes, lengths: self.lengths, velocities: self.velocities } }
@@ -123,6 +126,8 @@ impl Project {
         if !self.master.is_finite() || !(0.0..=1.0).contains(&self.master) { return Err("Invalid master gain".into()); }
         if self.preview as usize >= PATTERNS || self.session.iter().any(|&v| v as usize > PATTERNS) { return Err("Invalid pattern selection".into()); }
         for t in &self.tracks {
+            t.synth.validate()?;
+            if let Some(a) = &t.audio { a.validate()?; }
             if t.clip_patterns.iter().any(|&v| v as usize >= PATTERNS)
                 || !t.pattern(0).validate() || t.extra.iter().any(|p| !p.validate()) {
                 return Err("Invalid clip, note length or velocity".into());
@@ -141,15 +146,19 @@ impl Project {
     }
     pub fn load(path: &Path) -> Result<Self, String> {
         let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-        if file.metadata().map_err(|e| e.to_string())?.len() > 1_048_576 {
-            return Err("Project exceeds 1 MiB".into());
+        if file.metadata().map_err(|e| e.to_string())?.len() > 160 * 1024 * 1024 {
+            return Err("Project exceeds 160 MiB".into());
         }
         let p: Self = serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
         p.validate()?;
         Ok(p)
     }
     pub fn song_bars(&self) -> usize {
-        (0..BARS).rfind(|&b| self.tracks.iter().any(|t| t.bars[b])).map_or(1, |b| b + 1)
+        {
+            let midi = (0..BARS).rfind(|&b| self.tracks.iter().any(|t| t.bars[b])).map_or(1, |b| b + 1);
+            let audio = self.tracks.iter().filter_map(|t| t.audio.as_ref()).filter(|a| !a.sampler).map(|a| a.start_bar as usize + ((a.frames() as f64 / RATE as f64) / (240.0 / self.bpm as f64)).ceil() as usize).max().unwrap_or(1);
+            midi.max(audio).min(BARS)
+        }
     }
 }
 
@@ -160,7 +169,7 @@ fn noise(seed: &mut u32) -> f32 {
     *seed ^= *seed << 13; *seed ^= *seed >> 17; *seed ^= *seed << 5;
     (*seed as f64 / u32::MAX as f64 * 2.0 - 1.0) as f32
 }
-fn hit(voice: Voice, pitch: u8, seconds: f32, gate: f32, seed: &mut u32) -> f32 {
+fn hit(voice: Voice, pitch: u8, seconds: f32, gate: f32, seed: &mut u32, synth: media::SynthSettings) -> f32 {
     let attack = (seconds / 0.004).min(1.0);
     match voice {
         Voice::Kick => attack * (-seconds * 14.0).exp() * (TAU * (47.0 * seconds + 4.0 * (1.0 - (-seconds * 38.0).exp()))).sin(),
@@ -187,8 +196,7 @@ fn hit(voice: Voice, pitch: u8, seconds: f32, gate: f32, seed: &mut u32) -> f32 
                 Voice::Square => (1..=harmonics).step_by(2).map(|n| (TAU * phase * n as f32).sin() / n as f32).sum::<f32>() * 0.7,
                 _ => 0.0,
             };
-            let release = ((gate + 0.04 - seconds) / 0.04).clamp(0.0, 1.0);
-            value * attack * release * 0.65
+            value * synth.envelope(seconds, gate) * 0.65
         }
     }
 }
@@ -259,7 +267,7 @@ mod tests {
 #[derive(Clone)]
 struct ActiveVoice {
     track: usize, voice: Voice, pitch: u8, age: usize, length: usize,
-    gate: f32, seed: u32, velocity: f32,
+    gate: f32, seed: u32, velocity: f32, synth: media::SynthSettings,
 }
 pub struct LiveSequencer {
     project: Project,
@@ -274,13 +282,18 @@ pub struct LiveSequencer {
     mix: [(f32, f32); TRACKS],
     session: [u8; TRACKS],
     peaks: [f32; TRACKS],
+    audio_pos: [Option<usize>; TRACKS],
+    audio_latched: [Option<media::AudioClip>; TRACKS],
+    filters: [[f32; 2]; TRACKS],
+    delay: Vec<[f32; 2]>,
+    delay_pos: usize,
 }
 impl LiveSequencer {
     pub fn new(project: Project, mode: Mode, looping: bool) -> Result<Self, String> {
         project.validate()?;
         let mut s = Self { project, mode, looping, next_step: 0, playing_step: None,
             remaining: 0, boundary: 0.0, frame: 0, voices: Vec::with_capacity(TRACKS * PITCHES * 6),
-            mix: [(0.0, 0.0); TRACKS], session: [0; TRACKS], peaks: [0.0; TRACKS] };
+            mix: [(0.0, 0.0); TRACKS], session: [0; TRACKS], peaks: [0.0; TRACKS], audio_pos: [None; TRACKS], audio_latched: std::array::from_fn(|_| None), filters: [[0.0; 2]; TRACKS], delay: vec![[0.0;2]; (RATE as usize * 3 / 10) * TRACKS], delay_pos: 0 };
         s.refresh_mix();
         Ok(s)
     }
@@ -318,24 +331,29 @@ impl LiveSequencer {
         self.next_step += 1;
         if step == 0 && matches!(self.mode, Mode::Session) { self.session = self.project.session; }
         for (i, t) in self.project.tracks.iter().enumerate() {
+            if step == 0 && matches!(self.mode, Mode::Song) {
+                if bar == 0 { self.audio_pos[i] = None; self.audio_latched[i] = None; }
+                if let Some(a) = &t.audio { if !a.sampler && a.start_bar as usize == bar { self.audio_pos[i] = Some(0); self.audio_latched[i] = Some(a.clone()); } }
+            }
             let slot = match self.mode {
                 Mode::Pattern => self.project.preview as usize,
                 Mode::Song => { if !t.bars[bar] { continue; } t.clip_patterns[bar] as usize }
                 Mode::Session => { if self.session[i] == 0 { continue; } self.session[i] as usize - 1 }
             };
             let pattern = t.pattern(slot);
+            if let Some(a) = &t.audio { if a.sampler && (pattern.steps[step] || pattern.notes.iter().any(|row| row[step])) { self.audio_pos[i] = Some(0); self.audio_latched[i] = Some(a.clone()); } }
             for row in 0..PITCHES {
                 let triggered = (row == 0 && pattern.steps[step]) || (!t.voice.drum() && pattern.notes[row][step]);
-                if triggered {
+                if triggered && !t.audio.as_ref().is_some_and(|a| a.sampler) {
                     let pitch = LOW_NOTE + row as u8;
                     let length_steps = pattern.lengths[row][step].max(1).min((STEPS - step) as u8);
                     let gate = (sp / RATE as f64 * (length_steps as f64 - 0.15)) as f32;
-                    let length = ((if t.voice.drum() { 0.32 } else { gate + 0.04 }) * RATE as f32) as usize;
+                    let length = ((if t.voice.drum() { 0.32 } else { gate + t.synth.release }) * RATE as f32) as usize;
                     let vel = pattern.velocities[row][step];
                     let velocity = if vel == 0 { 1.0 } else { vel as f32 / 127.0 };
                     // Cap worst-case polyphony and steal oldest voices rather than allocate indefinitely.
                     if self.voices.len() == self.voices.capacity() { self.voices.remove(0); }
-                    self.voices.push(ActiveVoice { track: i, voice: t.voice, pitch, age: 0, length, gate, velocity,
+                    self.voices.push(ActiveVoice { track: i, voice: t.voice, pitch, age: 0, length, gate, velocity, synth: t.synth,
                         seed: 1 + (i * 193 + bar * 53 + step * 7 + pitch as usize) as u32 });
                 }
             }
@@ -345,17 +363,33 @@ impl LiveSequencer {
     pub fn next_frame(&mut self) -> Option<[f32; 2]> {
         if self.remaining == 0 && !self.start_step() { return None; }
         let mut out = [0.0_f32; 2];
+        let mut channels = [[0.0_f32; 2]; TRACKS];
         for v in &mut self.voices {
-            let (l, r) = self.mix[v.track];
-            // Advance even muted voices so unmuting cannot restart old notes.
-            if l != 0.0 || r != 0.0 {
-                let x = hit(v.voice, v.pitch, v.age as f32 / RATE as f32, v.gate, &mut v.seed) * v.velocity;
-                self.peaks[v.track] = self.peaks[v.track].max((x * l).abs().max((x * r).abs()));
-                out[0] += x * l; out[1] += x * r;
-            }
+            let x = hit(v.voice, v.pitch, v.age as f32 / RATE as f32, v.gate, &mut v.seed, v.synth) * v.velocity;
+            channels[v.track][0] += x; channels[v.track][1] += x;
             v.age += 1;
         }
         self.voices.retain(|v| v.age < v.length);
+        for i in 0..TRACKS {
+            if let (Some(pos), Some(clip)) = (self.audio_pos[i], self.audio_latched[i].as_ref()) {
+                if let Some(v) = clip.sample(pos) {
+                    channels[i][0] += v[0]; channels[i][1] += v[1]; self.audio_pos[i] = Some(pos + 1);
+                } else { self.audio_pos[i] = None; }
+            }
+            let settings = self.project.tracks[i].synth;
+            let (l, r) = self.mix[i];
+            let d = self.delay_pos * TRACKS + i;
+            let delayed = self.delay[d];
+            for (ch, gain) in [l,r].into_iter().enumerate() {
+                let alpha = if settings.cutoff >= 0.999 {1.0} else {0.004 + settings.cutoff * settings.cutoff * 0.7};
+                self.filters[i][ch] += alpha * (channels[i][ch] - self.filters[i][ch]);
+                let input = self.filters[i][ch] * gain;
+                self.delay[d][ch] = if gain==0.0 {0.0} else {input + delayed[ch] * settings.delay * 0.5};
+                let value = if gain == 0.0 {0.0} else {input + delayed[ch] * settings.delay * 0.55};
+                self.peaks[i] = self.peaks[i].max(value.abs()); out[ch] += value;
+            }
+        }
+        self.delay_pos = (self.delay_pos + 1) % (self.delay.len()/TRACKS);
         self.remaining -= 1;
         self.frame += 1;
         let gain = self.project.master * 0.72;

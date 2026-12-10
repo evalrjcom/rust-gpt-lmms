@@ -18,7 +18,7 @@ fn text(s: &str,x: i32,y: i32,w: i32,h: i32,col: u32) {
     draw::draw_text2(s,x,y,w,h,Align::Left | Align::Inside);
 }
 #[derive(Clone, Copy)]
-enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8), Page(usize), Swing(f32), Metronome(bool), Auto(bool,usize,Option<f32>), ResizeNote(usize,usize,usize), AudioSlot(usize), Warp(usize), Fx(usize,f32), Bus(u8), MixerFx(usize,f32), SfLoad, SfRemove, SfPreset(usize), SfPage(i32), TrackPage(usize), PitchPage(usize), ImportSongMidi, ImportLmms, RenameTrack, Autosave, Quit, Smoke(usize), MonitorToggle, CapturePoll }
+enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8), Page(usize), Swing(f32), Metronome(bool), Auto(bool,usize,Option<f32>), ResizeNote(usize,usize,usize), AudioSlot(usize), Warp(usize), Fx(usize,f32), Bus(u8), MixerFx(usize,f32), SfLoad, SfRemove, SfPreset(usize), SfPage(i32), TrackPage(usize), PitchPage(usize), ImportSongMidi, ImportLmms, RenameTrack, Autosave, Quit, Smoke(usize), MonitorToggle, CapturePoll, CaptureFinish }
 struct State {
     p: Project, selected: usize, playhead: Arc<AtomicUsize>,
     undo: Vec<Project>, redo: Vec<Project>,
@@ -495,7 +495,7 @@ fn main() {
         while let Some(m)=r.recv() {
             let current_mode=match mode.value(){1=>Mode::Song,2=>Mode::Session,_=>Mode::Pattern};
             let mut st=state.borrow_mut();
-            if matches!(m,Msg::CapturePoll){if let Some((_,_,synced,c,_))=&capture{st.record_seconds=c.seconds();let end=*synced&&audio.as_ref().and_then(|a|a.sink.as_ref()).is_none_or(|s|s.empty());if c.full()||c.failed()||end||st.record_gate.load(Ordering::Acquire)==devices::CANCEL{s.send(Msg::Capture);}editor.redraw();}continue;}
+            if matches!(m,Msg::CapturePoll){if let Some((_,_,synced,c,_))=&capture{st.record_seconds=c.seconds();let end=*synced&&audio.as_ref().and_then(|a|a.sink.as_ref()).is_none_or(|s|s.empty());if c.full()||c.failed()||end||st.record_gate.load(Ordering::Acquire)==devices::CANCEL{s.send(Msg::CaptureFinish);}editor.redraw();}continue;}
             if st.recording&&matches!(m,Msg::Play|Msg::Pause|Msg::Undo|Msg::Redo|Msg::Generate(_)|Msg::ImportSongMidi|Msg::ImportLmms|Msg::SfLoad|Msg::SfRemove|Msg::SfPreset(_)|Msg::Bpm(_)){status.set_label("Finish recording before restarting or replacing the song/instrument");continue;}
             if matches!(m,Msg::Quit|Msg::New|Msg::Demo|Msg::Open)&&!confirm_replace(&st.p,unsaved,st.recording){continue;}
             if matches!(m,Msg::Quit){remove_recovery(recovery.as_deref());app::quit();return;}
@@ -547,11 +547,11 @@ fn main() {
                     else if st.monitor_enabled{st.monitor_enabled=false;}
                     else if dialog::choice2_default("Use headphones, not speakers. Live microphone monitoring can cause feedback.","Cancel","Enable headphones","")==Some(1){st.monitor_enabled=true;}
                 }
-                Msg::Capture=>{
+                Msg::Capture|Msg::CaptureFinish=>{
                     if let Some((track,clip_slot,_,c,monitor))=capture.take(){
                         drop(monitor);st.recording=false;let result=c.finish();st.record_gate.store(0,Ordering::Release);
                         match result{Ok(clip)=>{let bar=clip.start_bar as usize;st.p.tracks[track].set_clip(clip_slot,Some(clip));st.selected=track;st.track_page=track/PAGE_TRACKS;st.page=bar/PAGE_BARS;st.audio_slot=clip_slot;dirty=true;status.set_label(&format!("Recorded take at bar {}",bar+1));},Err(e)=>status.set_label(&format!("Recording: {e}"))}
-                    }else{
+                    }else if matches!(m,Msg::Capture){
                         let playing=audio.as_ref().and_then(|a|a.sink.as_ref()).is_some_and(|s|!s.empty());
                         let synced=playing&&audio.as_ref().is_some_and(|a|a.song&&a.sink.as_ref().is_some_and(|s|!s.is_paused()));
                         if playing&&!synced{status.set_label("Use running Song mode for overdub, or Stop for free recording");}
@@ -608,7 +608,7 @@ fn main() {
                 Msg::Pause => if let Some(sink)=audio.as_ref().and_then(|a|a.sink.as_ref()) {
                     if sink.is_paused(){sink.play();status.set_label("Playing");}else{sink.pause();status.set_label("Paused");}
                 },
-                Msg::Stop => { if capture.is_some(){s.send(Msg::Capture);} if let Some(a)=audio.as_mut(){a.stop();} st.playhead.store(0,Ordering::Relaxed); status.set_label("Stopped"); }
+                Msg::Stop => { if capture.is_some(){s.send(Msg::CaptureFinish);} if let Some(a)=audio.as_mut(){a.stop();} st.playhead.store(0,Ordering::Relaxed); status.set_label("Stopped"); }
                 Msg::Select(i)=>{st.selected=i;st.sf_page=0;},
                 Msg::Bpm(v)=>{st.p.bpm=v;dirty=true;}
                 Msg::Master(v)=>{st.p.master=v;dirty=true;}
@@ -642,7 +642,7 @@ fn main() {
             if dirty {
                 if st.undo.len() >= 64 { st.undo.remove(0); }
                 st.undo.push(before); st.redo.clear();unsaved=true;
-                if !matches!(m,Msg::ImportSongMidi|Msg::ImportLmms|Msg::ImportMidi|Msg::Capture){status.set_label("Edited • Playback updates live; save to keep changes.");}
+                if !matches!(m,Msg::ImportSongMidi|Msg::ImportLmms|Msg::ImportMidi|Msg::Capture|Msg::CaptureFinish){status.set_label("Edited • Playback updates live; save to keep changes.");}
             }
             if dirty || matches!(m,Msg::Undo|Msg::Redo|Msg::New|Msg::Demo|Msg::Open) {
                 if let Ok(snapshot)=ProjectSnapshot::new(st.p.clone()){if let Ok(mut p)=shared.lock(){p.0=p.0.wrapping_add(1);p.1=snapshot;}}

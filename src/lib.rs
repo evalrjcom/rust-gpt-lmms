@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::{f32::consts::TAU, path::Path};
 pub mod media;
+pub mod calibration;
 pub mod midi;
 pub mod compose;
 pub mod fx;

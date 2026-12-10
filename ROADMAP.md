@@ -110,3 +110,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ### RC23 corrective qualification
 - Both initial desktop jobs failed E0277 at the automation dialog's dynamic FLTK label; core passed. Correct label conversion, add modal Apply/Cancel smoke with synthetic points, exact automated master rack export and invalid-value no-clobber test, and extracted-package runtime verification. Preserve RC23 version until successful publication. Hardware, real plugin compatibility and clean-machine installations are not claimed by CI.
+
+## RC24 consolidated hardware qualification tools
+- RC23 corrected CI and publication passed. RC24 adds bounded click reference and signed WAV comparison with explicit correction, single MIDI-port selection and disconnect note cleanup, mixed-format automated native rack persistence and full-mix reference test. Synthetic measurements are not physical results. Continue qualification with the actual acceptance checklist rather than labeling 1.0 stable prematurely.

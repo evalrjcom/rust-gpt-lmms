@@ -14,3 +14,9 @@ Record OS/build SHA, interface model, driver, MIDI controller, actual sample rat
 Do not mark a gate passed from a fixture alone. Fix observed critical failures and rerun the exact test before stable tagging.
 
 RC23 manual correction: measure an uncorrected loopback take first, then set the observed signed offset in MIDI/Recording (positive = late input). Repeat the same loopback and record residual timing error; check drift separately over longer takes. Correction is limited to ±500 ms, applied to synchronized overdubs only, and must not be treated as automatic calibration.
+
+### RC24 measurement procedure
+1. In MIDI/Recording create a loopback click WAV, or run `rust-gpt-lmms --loopback-reference reference.wav` (22 seconds, 20 clicks). Keep monitoring off, use safe line levels; never connect an amplified speaker output to a line input.
+2. Import the reference in a project, set correction to zero, and record it through the physical output-to-input loopback. Align reference and recorded WAV starts to the same nominal transport point; do not trim the clicks to match. Export an unprocessed recorded take.
+3. Run `rust-gpt-lmms --measure-loopback reference.wav recorded.wav` or choose Measure recorded loopback in MIDI/Recording, reference first. Save the JSON output (CLI), including each signed sample offset. Reject ambiguous or clipped recordings; repeat at lower safe levels if needed.
+4. Explicitly apply the suggested median offset, repeat the identical physical test and report residual range and first-to-last change. Do not infer clock drift from only one reading, or treat a synthetic WAV comparison as a passed physical gate.

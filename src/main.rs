@@ -20,7 +20,7 @@ fn text(s: &str,x: i32,y: i32,w: i32,h: i32,col: u32) {
     draw::draw_text2(s,x,y,w,h,Align::Left | Align::Inside);
 }
 #[derive(Clone, Copy)]
-enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8), Page(usize), Swing(f32), Metronome(bool), Auto(bool,usize,Option<f32>), ResizeNote(usize,usize,usize), AudioSlot(usize), Warp(usize), Fx(usize,f32), Bus(u8), MixerFx(usize,f32), SfLoad, SfRemove, SfPreset(usize), SfPage(i32), TrackPage(usize), PitchPage(usize), ImportSongMidi, ImportLmms, RenameTrack, Autosave, Quit, Smoke(usize), MonitorToggle, CapturePoll, CaptureFinish, ClapEffect, Vst3Effect, ClapInstrument, LiveClapSelect, LiveClapBypass, LiveClapRemove, LiveClapRelink, LiveClapEditor, NativeAutomation, RecordingOffset, CancelExport }
+enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8), Page(usize), Swing(f32), Metronome(bool), Auto(bool,usize,Option<f32>), ResizeNote(usize,usize,usize), AudioSlot(usize), Warp(usize), Fx(usize,f32), Bus(u8), MixerFx(usize,f32), SfLoad, SfRemove, SfPreset(usize), SfPage(i32), TrackPage(usize), PitchPage(usize), ImportSongMidi, ImportLmms, RenameTrack, Autosave, Quit, Smoke(usize), MonitorToggle, CapturePoll, CaptureFinish, ClapEffect, Vst3Effect, ClapInstrument, LiveClapSelect, LiveClapBypass, LiveClapRemove, LiveClapRelink, LiveClapEditor, NativeAutomation, RecordingOffset, LoopbackReference, MeasureLoopback, CancelExport }
 struct State {
     p: Project, selected: usize, playhead: Arc<AtomicUsize>,
     undo: Vec<Project>, redo: Vec<Project>,
@@ -632,6 +632,16 @@ fn edit_native_config(c:&live_insert::Config)->Result<Option<rust_gpt_lmms::clap
 }
 fn main() {
     let command=std::env::args_os().nth(1);
+    if command.as_deref().is_some_and(|v|v=="--loopback-reference"||v=="--measure-loopback"){
+        let args:Vec<_>=std::env::args_os().collect();
+        let result=if command.as_deref().is_some_and(|v|v=="--loopback-reference")&&args.len()==3{
+            rust_gpt_lmms::calibration::reference_wav(std::path::Path::new(&args[2]))
+        }else if command.as_deref().is_some_and(|v|v=="--measure-loopback")&&args.len()==4{
+            rust_gpt_lmms::calibration::measure_wav(std::path::Path::new(&args[2]),std::path::Path::new(&args[3]))
+                .and_then(|m|serde_json::to_string_pretty(&m).map_err(|e|e.to_string())).map(|s|println!("{s}"))
+        }else{Err("Use --loopback-reference output.wav or --measure-loopback reference.wav recorded.wav".into())};
+        if let Err(e)=result{eprintln!("{e}");std::process::exit(1);}return;
+    }
     if command.as_deref().is_some_and(|v|v=="--automation-gui-smoke"){if let Err(e)=automation_gui_smoke(){eprintln!("{e}");std::process::exit(1);}return;}
     if command.as_deref().is_some_and(|v|v=="--vst3-editor"){if let Err(e)=vst3_editor_worker(){eprintln!("VST3 editor: {e}");std::process::exit(1);}return;}
     if command.as_deref().is_some_and(|v|v=="--clap-editor"||v=="--clap-editor-fixture"){
@@ -673,7 +683,7 @@ fn desktop_main(){
     let mut capture:Option<(usize,usize,bool,devices::Capture,Option<Sink>)>=None;
     let mut export:Option<export_job::Job>=None;
     let mut midi_input:Option<midir::MidiInputConnection<()>>=None;
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC23");
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC24");
     win.set_color(c(BG));
     let mut viewport=fltk::group::Scroll::new(0,0,1120,768,"");
     viewport.set_type(fltk::group::ScrollType::Both);
@@ -777,6 +787,8 @@ fn desktop_main(){
             let record_text=if model.recording{if g==devices::WAIT{"Armed — next song bar".into()}else{format!("Recording {:.1}/30 s",model.record_seconds)}}else{"Record at next song bar, or selected page when stopped".into()};
             text(&record_text,x+440,y+110,640,32,TEXT);
             rect(x+10,y+525,420,32,0x365273);text(&format!("Overdub correction: {:+} ms (click to change)",model.recording_offset),x+18,y+525,410,32,TEXT);
+            rect(x+440,y+525,250,32,0x365273);text("Create loopback click WAV",x+448,y+525,242,32,TEXT);
+            rect(x+700,y+525,300,32,0x365273);text("Measure recorded loopback",x+708,y+525,292,32,TEXT);
             text("Generate new eight-bar song (replaces current project; Undo restores it). Choose key, then style.",x+10,y+160,1070,30,TEXT);
             let names=["C","C#","D","Eb","E","F","F#","G","Ab","A","Bb","B"];
             for (i,n) in names.iter().enumerate(){let xx=x+10+i as i32*80;rect(xx,y+200,74,34,if model.key==i{0x35634f}else{LINE});text(n,xx+20,y+200,50,34,TEXT);}
@@ -933,6 +945,8 @@ fn desktop_main(){
             else if (10..210).contains(&x)&&(110..142).contains(&y){s.send(Msg::ImportSongMidi);}
             else if (225..430).contains(&x)&&(110..142).contains(&y){s.send(Msg::MonitorToggle);}
             else if (10..430).contains(&x)&&(525..557).contains(&y){s.send(Msg::RecordingOffset);}
+            else if (440..690).contains(&x)&&(525..557).contains(&y){s.send(Msg::LoopbackReference);}
+            else if (700..1000).contains(&x)&&(525..557).contains(&y){s.send(Msg::MeasureLoopback);}
             else if (10..970).contains(&x)&&(200..234).contains(&y){s.send(Msg::Key(((x-10)/80)as usize));}
             else if (10..730).contains(&x)&&(250..298).contains(&y){s.send(Msg::Generate(((x-10)/240)as usize));}
             else if (10..1066).contains(&x)&&(400..520).contains(&y){let k=LOW_NOTE+(poff+((x-10)/44)as usize)as u8;key_down=Some(k);s.send(Msg::Audition(k,100));}
@@ -1100,9 +1114,24 @@ fn desktop_main(){
                 Msg::ImportMidi=>if let Some(path)=file(false,"*.mid"){match rust_gpt_lmms::midi::import_pattern(&path){Ok((p,r))=>{if r.notes>0{st.p.tracks[t].set_pattern(slot,p);if st.p.tracks[t].voice.drum(){st.p.tracks[t].voice=Voice::Sine;}dirty=true;status.set_label(&format!("Imported {} notes; {} outside grid",r.notes,r.ignored));}else{status.set_label("No melodic notes in first bar and pitch range");}},Err(e)=>status.set_label(&format!("MIDI import failed: {e}"))}},
                 Msg::ExportMidi=>if let Some(path)=file(true,"*.mid"){status.set_label(&match rust_gpt_lmms::midi::export(&with_ext(path,"mid"),&st.p,current_mode){Ok(())=>"MIDI file exported".into(),Err(e)=>format!("MIDI export failed: {e}")});},
                 Msg::MidiConnect=>{
-                    if midi_input.take().is_some(){status.set_label("MIDI disconnected");}
-                    else{let result=(||->Result<_,String>{let mut input=midir::MidiInput::new("Rust GPT LMMS").map_err(|e|e.to_string())?;input.ignore(midir::Ignore::None);let ports=input.ports();let port=ports.first().ok_or("No MIDI input ports")?;let name=input.port_name(port).map_err(|e|e.to_string())?;let connection=input.connect(port,"Rust GPT LMMS input",move|_,bytes,_|{if bytes.len()>=3{s.send(Msg::Midi(bytes[0],bytes[1],bytes[2]));}},()).map_err(|e|e.to_string())?;Ok((connection,name))})();
-                    match result{Ok((c,name))=>{midi_input=Some(c);status.set_label(&format!("MIDI connected: {name}"));},Err(e)=>status.set_label(&format!("MIDI: {e}"))}}
+                    if midi_input.take().is_some(){
+                        for c in &st.live_clap{c.clear_notes();}
+                        if let Some(a)=audio.as_mut(){for (_,note) in a.notes.drain(){note.stop();}a.bend=1.;a.modulation=0.;}
+                        status.set_label("MIDI disconnected; held notes released");
+                    }
+                    else{let result=(||->Result<_,String>{
+                        let mut input=midir::MidiInput::new("Rust GPT LMMS").map_err(|e|e.to_string())?;input.ignore(midir::Ignore::None);
+                        let ports=input.ports();if ports.is_empty(){return Err("No MIDI input ports".into());}
+                        let index=if ports.len()==1{0}else{
+                            let names=ports.iter().enumerate().take(64).map(|(i,p)|format!("{}: {}",i+1,input.port_name(p).unwrap_or_else(|_|"Unknown port".into()))).collect::<Vec<_>>().join("\n");
+                            let Some(answer)=dialog::input_default(&format!("Choose MIDI input port (number):\n{names}"),"1")else{return Ok(None);};
+                            answer.trim().parse::<usize>().ok().and_then(|n|n.checked_sub(1)).filter(|&i|i<ports.len().min(64)).ok_or("Invalid MIDI port number")?
+                        };
+                        let port=&ports[index];let name=input.port_name(port).map_err(|e|e.to_string())?;
+                        let connection=input.connect(port,"Rust GPT LMMS input",move|_,bytes,_|{if bytes.len()>=3&&bytes[1]<128&&bytes[2]<128{s.send(Msg::Midi(bytes[0],bytes[1],bytes[2]));}},()).map_err(|e|e.to_string())?;
+                        Ok(Some((connection,name)))
+                    })();
+                    match result{Ok(Some((c,name)))=>{midi_input=Some(c);status.set_label(&format!("MIDI connected: {name}"));},Ok(None)=>{},Err(e)=>status.set_label(&format!("MIDI: {e}"))}}
                 }
                 Msg::MidiRecord=>{st.midi_record=!st.midi_record;status.set_label(if st.midi_record{"MIDI note capture armed"}else{"MIDI note capture off"});}
                 Msg::Midi(status_byte,d1,d2)=>{
@@ -1116,6 +1145,23 @@ fn desktop_main(){
                     else if kind==0xb0&&d1==1{if let Some(a)=audio.as_mut(){a.modulation=d2 as f32/127.;for sink in a.notes.values(){sink.set_volume(1.-a.modulation*0.25);}}}
                 }
                 Msg::Audition(k,v)=>{let playing=audio.as_ref().and_then(|a|a.sink.as_ref()).is_some_and(|s|!s.empty()&&!s.is_paused());if !route_native_note(&st.live_clap,t,k,v,playing){if audio.is_none(){audio=Audio::new().ok();}if let Some(a)=audio.as_mut(){if let Err(e)=a.audition(&st.p.tracks[t],k,v){status.set_label(&e);}}}}
+                Msg::LoopbackReference=>{
+                    if st.recording{status.set_label("Finish recording before creating a reference");}
+                    else if let Some(path)=file(true,"*.wav"){match rust_gpt_lmms::calibration::reference_wav(&path){
+                        Ok(())=>status.set_label("22-second loopback reference saved; use safe line levels, monitoring off"),
+                        Err(e)=>status.set_label(&e)
+                    }}
+                }
+                Msg::MeasureLoopback=>{
+                    if st.recording{status.set_label("Finish recording before measuring");}
+                    else if let Some(reference)=file(false,"*.wav"){
+                        if let Some(recorded)=file(false,"*.wav"){match rust_gpt_lmms::calibration::measure_wav(&reference,&recorded){
+                            Ok(v)=>{let report=format!("{} pulses • median {:+.2} ms • range {:+.2} to {:+.2} ms • first-to-last change {:+.2} ms. Apply rounded correction {:+} ms to future synced overdubs?",v.pulses,v.median_ms,v.min_ms,v.max_ms,v.first_to_last_ms,v.suggested_correction_ms);
+                                if dialog::choice2_default(&report,"Keep current","Apply offset","") == Some(1){st.recording_offset=v.suggested_correction_ms;status.set_label("Measured offset applied; repeat loopback to verify residual");}
+                            },Err(e)=>status.set_label(&format!("Loopback: {e}"))
+                        }}
+                    }
+                }
                 Msg::RecordingOffset=>{if st.recording{status.set_label("Finish recording before changing correction");}else if let Some(v)=dialog::input_default("Measured overdub offset in ms (−500 to +500). Positive trims late input; negative pads early input. Free recording unaffected.",&st.recording_offset.to_string()){match v.trim().parse::<i32>(){Ok(v) if (-500..=500).contains(&v)=>{st.recording_offset=v;status.set_label("Manual overdub correction updated; measure loopback to calibrate");},_=>status.set_label("Invalid offset")}}}
                 Msg::MonitorToggle=>{
                     if st.recording{status.set_label("Stop recording before changing monitoring");}
@@ -1320,7 +1366,7 @@ fn desktop_main(){
             }
             refresh(&st,&mut selected,&mut voice,&mut gain,&mut pan,&mut mute,&mut solo,&mut bpm,&mut master);
             pattern.set_value(st.p.preview as i32);page.set_value(st.page as i32);track_page.set_value(st.track_page as i32);pitch_page.set_value(st.pitch_page as i32);swing.set_value(st.p.swing as f64);metro.set_value(st.p.metronome);
-            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC23 *"}else{"Rust GPT LMMS — 1.0 RC23"});
+            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC24 *"}else{"Rust GPT LMMS — 1.0 RC24"});
             drop(st); editor.redraw();
         }
     }

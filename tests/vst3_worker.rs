@@ -57,3 +57,34 @@ use rust_gpt_lmms::{clap_effect::{read_pcm,write_pcm,read_json},vst3_effect::Des
     write_note_block(&mut tx,&[]).unwrap();assert_eq!(read_block(&mut rx).unwrap().unwrap()[0],[0.25;2]);
     drop(tx);assert!(child.wait().unwrap().success());
 }
+
+#[test]fn mixed_clap_vst3_rack_export_and_persistence(){
+    use rust_gpt_lmms::{Project,Mode,LiveSequencer,clap_effect::{RackSpec,Settings,SavedInsert,AutomationPoint}};
+    use std::sync::Arc;
+    let (Some(clap),Some(vst3))=(std::env::var_os("RGM_CLAP_FIXTURE"),std::env::var_os("RGM_VST3_FIXTURE"))else{return;};
+    let clap=std::fs::canonicalize(clap).unwrap();let vst3=std::fs::canonicalize(vst3).unwrap();
+    let tmp=tempfile::tempdir().unwrap();let scan=tmp.path().join("scan.json");let project=tmp.path().join("mixed.rgm");let request=tmp.path().join("rack.json");let wav=tmp.path().join("mixed.wav");
+    let app=env!("CARGO_BIN_EXE_rust-gpt-lmms");
+    assert!(std::process::Command::new(app).arg("--vst3-scan").arg(&vst3).arg(&scan).status().unwrap().success());
+    let list:Vec<Descriptor>=read_json(&scan).unwrap();
+    let settings=|id:String,value:f64|Settings{plugin_id:id,values:vec![(17,value)],wet:0.5,native_state:None,automation:vec![AutomationPoint{frame:256,id:17,value:0.75}]};
+    let rack=vec![
+        RackSpec{path:clap,index:0,track:Some(0),instrument:false,vst3:false,settings:Some(settings("org.rgm.fixture.gain".into(),0.25))},
+        RackSpec{path:vst3.clone(),index:0,track:Some(1),instrument:false,vst3:true,settings:Some(settings(list[0].id.clone(),0.5))},
+        RackSpec{path:vst3,index:0,track:None,instrument:false,vst3:true,settings:Some(settings(list[0].id.clone(),0.25))}
+    ];
+    let mut p=Project::demo();p.bpm=240;p.metronome=false;p.tracks[0].fx.bus=1;
+    p.native_rack=Arc::new(rack.iter().map(|r|SavedInsert{track:r.track,instrument:false,vst3:r.vst3,name:"Mixed fixture".into(),settings:r.settings.clone().unwrap(),bypass:false}).collect());
+    p.save(&project).unwrap();let loaded=Project::load(&project).unwrap();assert_eq!(loaded.native_rack,p.native_rack);
+    std::fs::write(&request,serde_json::to_vec(&rack).unwrap()).unwrap();
+    assert!(std::process::Command::new(app).arg("--clap-rack-export").arg(&project).arg("pattern").arg(&request).arg(&wav).status().unwrap().success());
+    let actual=hound::WavReader::open(wav).unwrap().samples::<i16>().collect::<Result<Vec<_>,_>>().unwrap();
+    let mut engine=LiveSequencer::new(loaded,Mode::Pattern,false).unwrap();let mut expected=Vec::new();let mut frame_index=0;
+    let fx=|v:f32,g:f32|v.clamp(-1.,1.)*g*0.5+v*0.5;
+    while let Some(mut frame)=engine.next_mix_frame(){
+        let (a,b)=if frame_index<256{(0.25,0.5)}else{(0.75,0.75)};
+        frame.channels[0]=frame.channels[0].map(|v|fx(v,a));frame.channels[1]=frame.channels[1].map(|v|fx(v,b));
+        expected.extend(engine.finish_mix(frame).map(|v|(fx(v,a).clamp(-1.,1.)*i16::MAX as f32).round()as i16));frame_index+=1;
+    }
+    assert_eq!(actual.len(),expected.len());assert!(actual.iter().zip(expected).all(|(a,b)|(*a as i32-b as i32).abs()<=1));
+}

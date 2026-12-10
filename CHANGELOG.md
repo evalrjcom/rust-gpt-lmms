@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.24 — consolidated qualification tools
+- Generate a no-clobber calibration click WAV and estimate signed loopback offsets from two aligned WAV files; explicit correction.
+- Select MIDI input port; release held notes on manual disconnect.
+- Mixed CLAP/VST3 rack persistence and automated full-mix integration test on both platforms.
+
+
 ## 1.0.0-rc.23 — consolidated automation and recording correction
 - CLAP sample-offset parameter events in effect and instrument streams, and offline clip render.
 - Graphical native automation point editor for CLAP and VST3.

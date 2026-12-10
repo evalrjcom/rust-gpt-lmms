@@ -65,3 +65,19 @@ fn fixture_worker_lifecycle_and_audio(){
     let path=std::fs::canonicalize(path).unwrap();
     assert!(std::process::Command::new(env!("CARGO_BIN_EXE_rust-gpt-lmms")).arg("--clap-live-fixture-test").arg(path).status().unwrap().success());
 }
+
+#[test]fn master_export_matches_effect_stream_with_preset_and_latency(){
+    use rust_gpt_lmms::{Project,Mode,render,clap_effect::{Settings,save_settings}};
+    let Some(path)=std::env::var_os("RGM_CLAP_FIXTURE")else{return;};let path=std::fs::canonicalize(path).unwrap();
+    let tmp=tempfile::tempdir().unwrap();let project=tmp.path().join("song.rgm");let output=tmp.path().join("master.wav");let preset=tmp.path().join("preset.rgpreset");
+    let mut p=Project::demo();p.bpm=240;p.save(&project).unwrap();
+    let s=Settings{plugin_id:"org.rgm.fixture.gain".into(),values:vec![(17,0.25)],wet:0.5,native_state:None};save_settings(&preset,&s).unwrap();
+    let app=env!("CARGO_BIN_EXE_rust-gpt-lmms");
+    assert!(std::process::Command::new(app).arg("--clap-master-export").arg(&path).arg("0").arg(&project).arg("pattern").arg(&output).arg(&preset).status().unwrap().success());
+    let actual=hound::WavReader::open(&output).unwrap().samples::<i16>().collect::<Result<Vec<_>,_>>().unwrap();
+    let expected=render(&p,Mode::Pattern).unwrap().iter().map(|v|((v*0.25*0.5+v*0.5)*i16::MAX as f32).round()as i16).collect::<Vec<_>>();
+    assert_eq!(actual,expected);
+    let before=std::fs::read(&output).unwrap();
+    assert!(!std::process::Command::new(app).arg("--clap-master-export").arg(&path).arg("99").arg(&project).arg("pattern").arg(&output).arg(&preset).status().unwrap().success());
+    assert_eq!(std::fs::read(&output).unwrap(),before);
+}

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.11 — live preset recall and master export
+- Load path-free CLAP parameter/native state presets into the explicitly authorized master worker.
+- Wet mix and stereo WAV master export share the persistent float processing path; fixed latency compensation, streamed samples and atomic destination install.
+- Native fixture checks sample-equivalent export and failure preservation.
+
+
 ## 1.0.0-rc.10 — experimental live master CLAP insert
 - Persistent stereo CLAP worker, fixed-size float protocol, bounded nonblocking audio queues.
 - Latency-aligned dry bypass/fallback and worker timeout/reaping; session-only master preview.

@@ -65,3 +65,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC10 live preview milestone
 - RC9 core and both desktop jobs passed. RC10 introduces experimental session-only master CLAP preview, bounded worker queues, delayed dry bypass/fallback and fixed latency alignment. It does not yet provide per-channel effects, realtime instruments, export parity, native editors or VST3. Hardware calibration and third-party compatibility remain open.
+
+## RC11 master export parity
+- RC10 published and both desktop integration jobs passed. RC11 adds live master preset/native-state recall, wet mix and streaming master WAV export through the same effect block processor, with fixed latency alignment and atomic install. Native fixture verifies sample equivalence, duration and failed export protection. Per-track inserts, realtime instruments, VST3 and hardware validation remain open.

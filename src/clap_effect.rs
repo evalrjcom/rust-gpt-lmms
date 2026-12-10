@@ -359,21 +359,41 @@ pub fn write_block(w:&mut impl std::io::Write,b:&StreamBlock)->std::io::Result<(
 /// Default-parameter stereo effect, persistent instance, fixed block size.
 /// A changing latency or restart ends the worker and triggers dry fallback.
 pub unsafe fn stream_effect(path:&Path,index:u32,reader:&mut impl std::io::Read,writer:&mut impl std::io::Write)->Result<(),String>{
+    stream_effect_settings(path,index,None,reader,writer)
+}
+/// # Safety
+/// Execute explicitly trusted native code in a worker process only.
+pub unsafe fn stream_effect_settings(path:&Path,index:u32,settings:Option<&Settings>,reader:&mut impl std::io::Read,writer:&mut impl std::io::Write)->Result<(),String>{
+    effect_blocks(path,index,settings,|delay,previous|{
+        if let Some(block)=previous{write_block(writer,block).map_err(|e|e.to_string())?;}
+        else{writer.write_all(b"RGM1").and_then(|_|writer.write_all(&(delay as u32).to_le_bytes())).and_then(|_|writer.flush()).map_err(|e|e.to_string())?;}
+        read_block(reader).map_err(|e|e.to_string())
+    })
+}
+// Single persistent float DSP path shared by live playback and master export.
+unsafe fn effect_blocks(path:&Path,index:u32,settings:Option<&Settings>,mut next:impl FnMut(usize,Option<&StreamBlock>)->Result<Option<StreamBlock>,String>)->Result<(),String>{
     let entry=Entry::open(path)?;let factory=entry.factory()?;
     let d=list(factory)?.into_iter().find(|d|d.index==index).ok_or("Plugin index unavailable")?;
     let mut requests=Requests{restart:AtomicBool::new(false),callback:AtomicBool::new(false)};
     let host=host_for(&mut requests);let mut instance=instance_for(factory,&host,&d.id)?;
-    let p=instance.raw;let raw=&*p;validate_ports(p)?;
+    let p=instance.raw;let raw=&*p;
+    let mut parameter_events=Vec::new();
+    if let Some(s)=settings{s.validate()?;if s.plugin_id!=d.id{return Err("Preset belongs to another plugin".into());}if let Some(state)=&s.native_state{load_state(p,state)?;}
+        let info=parameter_info(p)?;for &(id,v) in &s.values{let (meta,cookie)=info.iter().find(|(x,_)|x.id==id).ok_or("Unknown parameter")?;
+            if v<meta.min||v>meta.max||(meta.stepped&&v.fract()!=0.){return Err("Parameter out of range".into());}
+            parameter_events.push(clap_event_param_value{header:clap_event_header{size:std::mem::size_of::<clap_event_param_value>()as u32,time:0,space_id:CLAP_CORE_EVENT_SPACE_ID,type_:CLAP_EVENT_PARAM_VALUE,flags:0},param_id:id,cookie:*cookie,note_id:-1,port_index:-1,channel:-1,key:-1,value:v});}}
+    validate_ports(p)?;
     if raw.deactivate.is_none()||raw.stop_processing.is_none(){return Err("Incomplete lifecycle".into());}
     if !raw.activate.ok_or("Missing activation")?(p,super::RATE as f64,1,BLOCK as u32){return Err("Activation failed".into());}instance.active=true;
     let delay=latency(p)?;
     if !raw.start_processing.ok_or("Missing start callback")?(p){return Err("Start failed".into());}instance.started=true;
     let run=raw.process.ok_or("Missing process callback")?;
-    writer.write_all(b"RGM1").and_then(|_|writer.write_all(&(delay as u32).to_le_bytes())).and_then(|_|writer.flush()).map_err(|e|e.to_string())?;
-    let events=clap_input_events{ctx:ptr::null_mut(),size:Some(event_count),get:Some(event_get)};
+    let mut events=clap_input_events{ctx:ptr::null_mut(),size:Some(event_count),get:Some(event_get)};
     let out_events=clap_output_events{ctx:ptr::null_mut(),try_push:Some(event_push)};
     let mut input=[[0.;BLOCK];2];let mut result=[[0.;BLOCK];2];let mut time=0i64;
-    while let Some(block)=read_block(reader).map_err(|e|e.to_string())?{
+    let mut pending=next(delay,None)?;
+    while let Some(block)=pending.take(){
+        events.ctx=if time==0{(&mut parameter_events as *mut Vec<clap_event_param_value>).cast()}else{ptr::null_mut()};
         if requests.restart.load(Ordering::Acquire){return Err("Plugin requested restart".into());}
         if requests.callback.swap(false,Ordering::AcqRel){if let Some(f)=raw.on_main_thread{f(p);}}
         for ch in 0..2{result[ch].fill(0.);for i in 0..BLOCK{let v=block[i][ch];if !v.is_finite(){return Err("Invalid input".into());}input[ch][i]=v.clamp(-1.,1.);}}
@@ -383,7 +403,46 @@ pub unsafe fn stream_effect(path:&Path,index:u32,reader:&mut impl std::io::Read,
         let q=clap_process{steady_time:time,frames_count:BLOCK as u32,transport:ptr::null(),audio_inputs:&ib,audio_outputs:&mut ob,audio_inputs_count:1,audio_outputs_count:1,in_events:&events,out_events:&out_events};
         if run(p,&q)==CLAP_PROCESS_ERROR||requests.restart.load(Ordering::Acquire)||latency(p)?!=delay{return Err("Plugin processing/reconfiguration failed".into());}
         let mut out=[[0.;2];BLOCK];for ch in 0..2{for i in 0..BLOCK{let v=result[ch][if ob.constant_mask&(1u64<<ch)!=0{0}else{i}];if !v.is_finite(){return Err("Non-finite plugin output".into());}out[i][ch]=v.clamp(-1.,1.);}}
-        write_block(writer,&out).map_err(|e|e.to_string())?;time=time.saturating_add(BLOCK as i64);
+        time=time.saturating_add(BLOCK as i64);pending=next(delay,Some(&out))?;
     }
     drop(instance);Ok(())
+}
+
+/// Render a whole project through the same persistent master effect as live
+/// playback. No real-time deadline: process as fast as the worker permits.
+/// Preserve the original song duration and compensate fixed plugin latency.
+/// # Safety
+/// The native plugin must be trusted and this must run in a worker process.
+pub unsafe fn export_master(path:&Path,index:u32,project:&super::Project,mode:super::Mode,output:&Path,settings:Option<&Settings>)->Result<(),String>{
+    project.validate()?;
+    let mut p=project.clone();p.metronome=false;
+    let mut engine=super::LiveSequencer::new(p,mode,false)?;
+    let dir=output.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
+    let mut tmp=tempfile::NamedTempFile::new_in(dir).map_err(|e|e.to_string())?;
+    let wet=settings.map_or(1.,|s|s.wet)as f32;
+    let mut dry=std::collections::VecDeque::<[f32;2]>::with_capacity(MAX_LATENCY+BLOCK*2);
+    let mut ended=false;let mut actual=0usize;let mut submitted=0usize;let mut processed=0usize;let mut written=0usize;
+    {
+        let mut wav=hound::WavWriter::new(std::io::BufWriter::new(tmp.as_file_mut()),hound::WavSpec{channels:2,sample_rate:super::RATE,bits_per_sample:16,sample_format: hound::SampleFormat::Int}).map_err(|e|e.to_string())?;
+        effect_blocks(path,index,settings,|delay,previous|{
+            if let Some(block)=previous{
+                for &frame in block{
+                    if processed>=delay&&processed-delay<actual{
+                        let src=dry.pop_front().ok_or("Dry alignment underflow")?;
+                        for ch in 0..2{let v=frame[ch]*wet+src[ch]*(1.-wet);if !v.is_finite(){return Err("Invalid output sample".into());}
+                            wav.write_sample((v.clamp(-1.,1.)*i16::MAX as f32).round()as i16).map_err(|e|e.to_string())?;}
+                        written+=1;
+                    }processed+=1;
+                }
+            }
+            if ended&&submitted>=actual+delay{return Ok(None);}
+            let mut block=[[0.;2];BLOCK];let mut real=0;
+            if !ended{for frame in &mut block{match engine.next_frame(){Some(x)=>{if x.iter().any(|v|!v.is_finite()){return Err("Invalid engine sample".into());}*frame=x;dry.push_back(x);actual+=1;real+=1;},None=>{ended=true;break;}}}}
+            if ended&&real==0&&submitted>=actual+delay{return Ok(None);}
+            submitted+=BLOCK;Ok(Some(block))
+        })?;
+        if written!=actual||!dry.is_empty(){return Err("Master output duration mismatch".into());}
+        wav.finalize().map_err(|e|e.to_string())?;
+    }
+    tmp.as_file().sync_all().map_err(|e|e.to_string())?;tmp.persist(output).map_err(|e|e.to_string())?;Ok(())
 }

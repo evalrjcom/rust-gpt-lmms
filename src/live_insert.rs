@@ -7,18 +7,19 @@ const BLOCKS:usize=8;
 type Packet=(u64,StreamBlock);
 const SILENCE:StreamBlock=[[0.;2];N];
 #[derive(Clone)]
-pub struct Config{pub path:std::path::PathBuf,pub index:u32,pub name:String,pub bypass:Arc<AtomicBool>,pub failed:Arc<AtomicBool>}
+pub struct Config{pub path:std::path::PathBuf,pub index:u32,pub name:String,pub settings:Option<clap_effect::Settings>,pub bypass:Arc<AtomicBool>,pub failed:Arc<AtomicBool>}
 pub struct Insert{
     tx:SyncSender<Packet>,rx:Receiver<Packet>,stop:Arc<AtomicBool>,failed:Arc<AtomicBool>,bypass:Arc<AtomicBool>,
     dry:Box<[StreamBlock;BLOCKS]>,delay:Vec<[f32;2]>,delay_pos:usize,latency:usize,
-    input:StreamBlock,wet:StreamBlock,output:StreamBlock,pending:Option<Packet>,seq:u64,at:usize
+    input:StreamBlock,wet:StreamBlock,output:StreamBlock,wet_mix:f32,pending:Option<Packet>,seq:u64,at:usize
 }
 impl Insert{
     pub fn start(config:&Config)->Result<Self,String>{
         config.failed.store(false,Ordering::Release);
-        let mut child=Command::new(std::env::current_exe().map_err(|e|e.to_string())?)
-            .arg("--clap-stream").arg(&config.path).arg(config.index.to_string())
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e|e.to_string())?;
+        let mut command=Command::new(std::env::current_exe().map_err(|e|e.to_string())?);
+        command.arg("--clap-stream").arg(&config.path).arg(config.index.to_string());
+        let settings_dir=if let Some(s)=&config.settings{let d=tempfile::tempdir().map_err(|e|e.to_string())?;let p=d.path().join("settings.json");clap_effect::save_settings(&p,s)?;command.arg(p);Some(d)}else{None};
+        let mut child=command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e|e.to_string())?;
         let mut input=child.stdin.take().ok_or("No worker stdin")?;
         let mut output=child.stdout.take().ok_or("No worker stdout")?;
         let(tx,requests)=mpsc::sync_channel::<Packet>(BLOCKS*2);
@@ -51,6 +52,7 @@ impl Insert{
         // source only raises an atomic flag. A hung pipe is interrupted by kill.
         let supervisor_stop=stop.clone();let supervisor_failed=config.failed.clone();
         std::thread::spawn(move||{
+            let _settings_dir=settings_dir; // retain settings file until child exits
             let mut busy_since=Some(Instant::now());
             loop{
                 if supervisor_stop.load(Ordering::Acquire)||supervisor_failed.load(Ordering::Acquire){break;}
@@ -62,10 +64,10 @@ impl Insert{
             supervisor_stop.store(true,Ordering::Release);let _=child.kill();let _=child.wait();let _=io.join();
         });
         let latency=match wait.recv_timeout(Duration::from_secs(6)){Ok(Ok(n))=>n,Ok(Err(e))=>{stop.store(true,Ordering::Release);return Err(e);},Err(_)=>{stop.store(true,Ordering::Release);return Err("CLAP worker initialization timed out".into());}};
-        Ok(Self::new(tx,rx,stop,config.failed.clone(),config.bypass.clone(),latency))
+        let mut insert=Self::new(tx,rx,stop,config.failed.clone(),config.bypass.clone(),latency);insert.wet_mix=config.settings.as_ref().map_or(1.,|s|s.wet)as f32;Ok(insert)
     }
     fn new(tx:SyncSender<Packet>,rx:Receiver<Packet>,stop:Arc<AtomicBool>,failed:Arc<AtomicBool>,bypass:Arc<AtomicBool>,latency:usize)->Self{
-        Self{tx,rx,stop,failed,bypass,dry:Box::new([SILENCE;BLOCKS]),delay:vec![[0.;2];latency],delay_pos:0,latency,input:SILENCE,wet:SILENCE,output:SILENCE,pending:None,seq:0,at:0}
+        Self{tx,rx,stop,failed,bypass,dry:Box::new([SILENCE;BLOCKS]),delay:vec![[0.;2];latency],delay_pos:0,latency,input:SILENCE,wet:SILENCE,output:SILENCE,wet_mix:1.,pending:None,seq:0,at:0}
     }
     pub fn tail_frames(&self)->usize{BLOCKS*N+self.latency}
     pub fn test_fixture(config:&Config)->Result<(),String>{
@@ -100,7 +102,7 @@ impl Insert{
     }
     pub fn frame(&mut self,x:[f32;2])->[f32;2]{
         if self.at==0{self.pick_block();}
-        let y=if self.bypass.load(Ordering::Relaxed)||self.failed.load(Ordering::Acquire){self.output[self.at]}else{self.wet[self.at]};
+        let y=if self.bypass.load(Ordering::Relaxed)||self.failed.load(Ordering::Acquire){self.output[self.at]}else{std::array::from_fn(|ch|self.wet[self.at][ch]*self.wet_mix+self.output[self.at][ch]*(1.-self.wet_mix))};
         let delayed=if self.delay.is_empty(){x}else{let v=self.delay[self.delay_pos];self.delay[self.delay_pos]=x;self.delay_pos=(self.delay_pos+1)%self.delay.len();v};
         self.dry[(self.seq%BLOCKS as u64)as usize][self.at]=delayed;self.input[self.at]=x;
         self.at+=1;

@@ -109,8 +109,26 @@ jobs:
         run: |
           set -euo pipefail
           export RGM_QUALIFICATION_PACKAGES="$(dpkg-query -W dpf-plugins-clap dpf-plugins-vst3)"
-          # Only use explicitly named libraries from the installed distro packages.
-          clap_eq=$(dpkg -L dpf-plugins-clap | grep -E '/3BandEQ\.clap        if: runner.os == 'Windows'
+          clap_eq=$(dpkg -L dpf-plugins-clap | grep -E '/3BandEQ\.clap$' | head -1)
+          clap_rev=$(dpkg -L dpf-plugins-clap | grep -E '/MVerb\.clap$' | head -1)
+          clap_inst=$(dpkg -L dpf-plugins-clap | grep -E '/Nekobi\.clap$' | head -1)
+          timeout 240s xvfb-run -a python3 scripts/qualify_plugins.py \
+            --exe target/release/rust-gpt-lmms --report qualification/plugins.json \
+            --plugin clap effect "$clap_eq" --plugin clap effect "$clap_rev" \
+            --plugin vst3 effect /usr/lib/vst3/3BandEQ.vst3 \
+            --plugin vst3 effect /usr/lib/vst3/MVerb.vst3 \
+            --plugin clap instrument "$clap_inst" \
+            --plugin vst3 instrument /usr/lib/vst3/Nekobi.vst3 \
+            --require-effects-both-formats
+      - name: Preserve independent plugin qualification evidence
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: third-party-plugin-qualification
+          path: qualification/plugins.json
+          if-no-files-found: warn
+      - name: Package Windows
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force package

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.6 — streaming export and release reliability
+- Atomic streamed WAV export, no-clobber stems, failure preservation and sample-equivalence tests.
+- Cross-platform dense 16-track offline render stress check.
+- Independently preserved checksummed release bundle for publication failures.
+
+
 ## 1.0.0-rc.5 — experimental CLAP offline processing
 - Explicit trust prompt, per-file descriptor scan and separate worker for default-parameter stereo effect rendering.
 - Bounded PCM, timeout, finite-output validation, lifecycle cleanup, undoable clip replacement.

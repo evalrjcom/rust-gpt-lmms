@@ -75,7 +75,7 @@ impl SynthSettings {
 pub fn export_stems(dir:&Path,p:&Project,mode:Mode)->Result<Vec<PathBuf>,String>{
     let mut paths=Vec::new();let solo=p.tracks.iter().any(|t|t.solo&&!t.mute);
     for i in 0..TRACKS {let path=dir.join(format!("track-{:02}.wav",i+1));if path.exists(){return Err(format!("Refusing to overwrite {}",path.display()));}paths.push(path);}
-    for (i,path) in paths.iter().enumerate(){let mut q=p.clone();for(j,t) in q.tracks.iter_mut().enumerate(){t.mute=t.mute||j!=i||(solo&&!t.solo);t.solo=false;}export_wav(path,&q,mode)?;}Ok(paths)
+    for (i,path) in paths.iter().enumerate(){let mut q=p.clone();for(j,t) in q.tracks.iter_mut().enumerate(){t.mute=t.mute||j!=i||(solo&&!t.solo);t.solo=false;}super::export_wav_new(path,&q,mode)?;}Ok(paths)
 }
 #[cfg(test)]
 mod tests{

@@ -52,6 +52,15 @@ jobs:
           $env:RGM_CLAP_FIXTURE = "$env:RUNNER_TEMP/gain.clap"
           cargo test --test clap_worker
       - run: cargo build --release
+      - name: Windows dense render stress test
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath target/release/rust-gpt-lmms.exe -ArgumentList '--render-stress-test' -PassThru -Wait -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "Stress render failed: $($p.ExitCode)" }
+      - name: Linux dense render stress test
+        if: runner.os == 'Linux'
+        run: timeout 60s target/release/rust-gpt-lmms --render-stress-test
       - name: Linux GUI smoke test (all nine editors)
         if: runner.os == 'Linux'
         run: timeout 30s xvfb-run -a target/release/rust-gpt-lmms --smoke-test
@@ -101,6 +110,19 @@ jobs:
           pattern: rust-gpt-lmms-*
           path: dist
           merge-multiple: true
+      - name: Prepare verified release bundle
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - name: Preserve checksummed packages before release publication
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-release-bundle
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
       - name: Publish versioned release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -113,5 +135,4 @@ jobs:
             echo "Release $tag already exists; not overwriting it."
             exit 0
           fi
-          (cd dist && sha256sum *.zip *.tar.gz > SHA256SUMS.txt)
           gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "Rust GPT LMMS $tag" --notes-file CHANGELOG.md --prerelease

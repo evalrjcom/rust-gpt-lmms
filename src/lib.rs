@@ -278,13 +278,31 @@ pub fn render(p: &Project, mode: Mode) -> Result<Vec<f32>, String> {
     Ok(out)
 }
 
+/// Stream directly into a sibling temporary file. A failed render never
+/// truncates an existing destination and long songs need no full-song buffer.
 pub fn export_wav(path: &Path, p: &Project, mode: Mode) -> Result<(), String> {
-    let samples = render(p, mode)?;
-    let mut writer = hound::WavWriter::create(path, hound::WavSpec {
-        channels: 2, sample_rate: RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int,
-    }).map_err(|e| e.to_string())?;
-    for x in samples { writer.write_sample((x * i16::MAX as f32).round() as i16).map_err(|e| e.to_string())?; }
-    writer.finalize().map_err(|e| e.to_string())
+    export_wav_impl(path,p,mode,true)
+}
+pub(crate) fn export_wav_new(path:&Path,p:&Project,mode:Mode)->Result<(),String>{
+    export_wav_impl(path,p,mode,false)
+}
+fn export_wav_impl(path:&Path,p:&Project,mode:Mode,replace:bool)->Result<(),String>{
+    p.validate()?;
+    let dir=path.parent().filter(|x|!x.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
+    let mut tmp=tempfile::NamedTempFile::new_in(dir).map_err(|e|e.to_string())?;
+    let mut q=p.clone();q.metronome=false;let mut engine=LiveSequencer::new(q,mode,false)?;
+    {
+        let mut writer=hound::WavWriter::new(std::io::BufWriter::new(tmp.as_file_mut()),hound::WavSpec{
+            channels:2,sample_rate:RATE,bits_per_sample:16,sample_format:hound::SampleFormat::Int,
+        }).map_err(|e|e.to_string())?;
+        while let Some(frame)=engine.next_frame(){for x in frame{
+            if !x.is_finite(){return Err("Non-finite render sample".into());}
+            writer.write_sample((x.clamp(-1.,1.)*i16::MAX as f32).round()as i16).map_err(|e|e.to_string())?;
+        }}
+        writer.finalize().map_err(|e|e.to_string())?;
+    }
+    tmp.as_file().sync_all().map_err(|e|e.to_string())?;
+    if replace{tmp.persist(path).map_err(|e|e.to_string())?;}else{tmp.persist_noclobber(path).map_err(|e|e.to_string())?;}Ok(())
 }
 
 #[cfg(test)]
@@ -662,3 +680,17 @@ mod release_candidate_tests {
         p.bpm=0;assert!(ProjectSnapshot::new(p).is_err());
     }
 }
+
+#[cfg(test)]mod safe_export_tests{use super::*;
+#[test]fn failed_export_preserves_existing_file(){
+    let d=tempfile::tempdir().unwrap();let file=d.path().join("keep.wav");std::fs::write(&file,b"keep").unwrap();
+    let mut p=Project::default();p.bpm=0;assert!(export_wav(&file,&p,Mode::Pattern).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(),b"keep");
+    p.bpm=240;assert!(export_wav_new(&file,&p,Mode::Pattern).is_err());assert_eq!(std::fs::read(&file).unwrap(),b"keep");
+}
+#[test]fn streamed_samples_match_renderer(){
+    let d=tempfile::tempdir().unwrap();let file=d.path().join("out.wav");let mut p=Project::demo();p.bpm=240;
+    export_wav(&file,&p,Mode::Pattern).unwrap();let mut r=hound::WavReader::open(file).unwrap();
+    let expected:Vec<i16>=render(&p,Mode::Pattern).unwrap().into_iter().map(|v|(v*i16::MAX as f32).round()as i16).collect();
+    assert_eq!(r.samples::<i16>().collect::<Result<Vec<_>,_>>().unwrap(),expected);
+}}

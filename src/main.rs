@@ -184,7 +184,21 @@ fn audio_smoke()->Result<(),String>{
     audio.stop();if audio.sink.is_some(){return Err("Stop failed".into());}
     println!("Virtual output: signal, transport, capture gate, pause/resume/stop passed");Ok(())
 }
+fn render_stress()->Result<(),String>{
+    let mut p=Project::default();p.bpm=240;p.swing=0.3;
+    for (i,t) in p.tracks.iter_mut().enumerate(){
+        t.voice=if i%2==0{Voice::Triple}else{Voice::Fm};t.gain=0.18;t.fx.compression=0.3;t.fx.reverb_send=0.15;t.fx.bus=1+(i%2)as u8;
+        t.synth.delay=0.15;t.synth.release=0.12;
+        let mut pat=rust_gpt_lmms::Pattern::default();for step in [0,4,8,12]{for row in [24,28,31,36]{pat.notes[row][step]=true;pat.lengths[row][step]=4;pat.velocities[row][step]=80;}}
+        t.set_pattern(0,pat);t.bars[0]=true;t.bars[1]=true;
+    }
+    let start=std::time::Instant::now();let mut engine=LiveSequencer::new(p,Mode::Song,false)?;let mut n=0usize;let mut peak=0.0f32;
+    while let Some(v)=engine.next_frame(){for x in v{if !x.is_finite()||x.abs()>1.{return Err("Stress render emitted invalid sample".into());}peak=peak.max(x.abs());}n+=1;}
+    if n!=RATE as usize*2||peak<0.01{return Err(format!("Stress render invalid duration or peak: {n}, {peak}"));}
+    let elapsed=start.elapsed().as_secs_f64();println!("16-track dense render: {n} frames, {:.3}s elapsed, {:.2}x real time, peak {:.3}",elapsed,2.0/elapsed.max(0.000001),peak);Ok(())
+}
 fn main() {
+    if std::env::args_os().any(|a|a=="--render-stress-test"){if let Err(e)=render_stress(){eprintln!("{e}");std::process::exit(1);}return;}
     if let Some(result)=plugin_worker(){if let Err(e)=result{eprintln!("CLAP: {e}");std::process::exit(1);}return;}
     if std::env::args().any(|a|a=="--audio-smoke-test"){
         if let Err(e)=audio_smoke(){eprintln!("{e}");std::process::exit(1);}return;
@@ -207,7 +221,7 @@ fn main() {
     let mut audio = if smoke{None}else{Audio::new().ok()};
     let mut capture:Option<(usize,usize,bool,devices::Capture,Option<Sink>)>=None;
     let mut midi_input:Option<midir::MidiInputConnection<()>>=None;
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC5");
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC6");
     win.set_color(c(BG));
     let mut viewport=fltk::group::Scroll::new(0,0,1120,768,"");
     viewport.set_type(fltk::group::ScrollType::Both);
@@ -725,7 +739,7 @@ fn main() {
             }
             refresh(&st,&mut selected,&mut voice,&mut gain,&mut pan,&mut mute,&mut solo,&mut bpm,&mut master);
             pattern.set_value(st.p.preview as i32);page.set_value(st.page as i32);track_page.set_value(st.track_page as i32);pitch_page.set_value(st.pitch_page as i32);swing.set_value(st.p.swing as f64);metro.set_value(st.p.metronome);
-            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC5 *"}else{"Rust GPT LMMS — 1.0 RC5"});
+            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC6 *"}else{"Rust GPT LMMS — 1.0 RC6"});
             drop(st); editor.redraw();
         }
     }

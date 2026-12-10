@@ -50,3 +50,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC5 CLAP milestone
 - Experimental offline CLAP stereo effect scan and render in an explicitly authorized worker process; original fixture tests processing. This is not a sandbox, full CLAP host, or completion of the native plugin gate. Live inserts, parameter/state recall, instrument hosting, VST3, and real plugin compatibility tests remain open.
+
+## RC6 reliability milestone
+- RC4 core, desktop, GUI and virtual-output jobs succeeded; release publication returned HTTP 403. RC6 preserves a checksum-verified bundle before publication and adds streamed exports plus dense offline stress checks. Physical input/output and live VST3/CLAP hosting remain release gates.

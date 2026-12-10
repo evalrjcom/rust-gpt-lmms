@@ -81,3 +81,18 @@ fn fixture_worker_lifecycle_and_audio(){
     assert!(!std::process::Command::new(app).arg("--clap-master-export").arg(&path).arg("99").arg(&project).arg("pattern").arg(&output).arg(&preset).status().unwrap().success());
     assert_eq!(std::fs::read(&output).unwrap(),before);
 }
+
+#[test]fn channel_export_preserves_other_tracks_and_bus_mix(){
+    use rust_gpt_lmms::{Project,Mode,LiveSequencer,clap_effect::{Settings,save_settings}};
+    let Some(path)=std::env::var_os("RGM_CLAP_FIXTURE")else{return;};let path=std::fs::canonicalize(path).unwrap();
+    let tmp=tempfile::tempdir().unwrap();let project=tmp.path().join("song.rgm");let output=tmp.path().join("channel.wav");let preset=tmp.path().join("preset.rgpreset");
+    let mut p=Project::demo();p.bpm=240;p.metronome=false;p.tracks[0].fx.bus=1;p.tracks[0].fx.reverb_send=0.25;p.save(&project).unwrap();
+    let s=Settings{plugin_id:"org.rgm.fixture.gain".into(),values:vec![(17,0.25)],wet:0.5,native_state:None};save_settings(&preset,&s).unwrap();
+    let app=env!("CARGO_BIN_EXE_rust-gpt-lmms");
+    assert!(std::process::Command::new(app).arg("--clap-channel-export").arg(&path).arg("0").arg(&project).arg("pattern").arg("0").arg(&output).arg(&preset).status().unwrap().success());
+    let actual=hound::WavReader::open(&output).unwrap().samples::<i16>().collect::<Result<Vec<_>,_>>().unwrap();
+    let mut expected=Vec::new();let mut engine=LiveSequencer::new(p,Mode::Pattern,false).unwrap();
+    while let Some(mut frame)=engine.next_mix_frame(){for v in &mut frame.channels[0]{*v=v.clamp(-1.,1.)*0.25*0.5+*v*0.5;}
+        expected.extend(engine.finish_mix(frame).map(|v|(v.clamp(-1.,1.)*i16::MAX as f32).round()as i16));}
+    assert_eq!(actual.len(),expected.len());assert!(actual.iter().zip(expected).all(|(a,b)|(*a as i32-b as i32).abs()<=1));
+}

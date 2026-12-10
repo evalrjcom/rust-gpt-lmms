@@ -1,13 +1,13 @@
 //! Bounded, fail-open master preview insert. Native DSP lives in a child.
 //! The audio thread only performs fixed-size copies and nonblocking queue
 //! operations. No pipes, locks, waiting or plugin calls on the audio callback.
-use std::{path::Path,io::Read,process::{Command,Stdio},sync::{Arc,atomic::{AtomicBool,Ordering},mpsc::{self,SyncSender,Receiver,TryRecvError}},time::{Duration,Instant}};
+use std::{io::Read,process::{Command,Stdio},sync::{Arc,atomic::{AtomicBool,Ordering},mpsc::{self,SyncSender,Receiver,TryRecvError}},time::{Duration,Instant}};
 use rust_gpt_lmms::clap_effect::{self,StreamBlock,STREAM_BLOCK as N};
 const BLOCKS:usize=8;
 type Packet=(u64,StreamBlock);
 const SILENCE:StreamBlock=[[0.;2];N];
 #[derive(Clone)]
-pub struct Config{pub path:std::path::PathBuf,pub index:u32,pub name:String,pub settings:Option<clap_effect::Settings>,pub bypass:Arc<AtomicBool>,pub failed:Arc<AtomicBool>}
+pub struct Config{pub path:std::path::PathBuf,pub index:u32,pub name:String,pub track:Option<usize>,pub settings:Option<clap_effect::Settings>,pub bypass:Arc<AtomicBool>,pub failed:Arc<AtomicBool>}
 pub struct Insert{
     tx:SyncSender<Packet>,rx:Receiver<Packet>,stop:Arc<AtomicBool>,failed:Arc<AtomicBool>,bypass:Arc<AtomicBool>,
     dry:Box<[StreamBlock;BLOCKS]>,delay:Vec<[f32;2]>,delay_pos:usize,latency:usize,
@@ -129,3 +129,22 @@ impl Drop for Insert{fn drop(&mut self){self.stop.store(true,Ordering::Release);
     let failed=Arc::new(AtomicBool::new(true));let mut x=Insert::new(tx,rx,Arc::new(AtomicBool::new(false)),failed,Arc::new(AtomicBool::new(false)),7);
     for n in 0..BLOCKS*N+8{let y=x.frame(if n==0{[0.7,0.4]}else{[0.;2]});assert_eq!(y,if n==BLOCKS*N+7{[0.7,0.4]}else{[0.;2]});}
 }}
+
+/// The entire post-fader mix frame is delayed, including routing and automation
+/// metadata. Replace just the selected channel with the worker's aligned output.
+pub struct ChannelInsert{pub insert:Insert,track:usize,frames:Vec<rust_gpt_lmms::MixFrame>,pos:usize}
+impl ChannelInsert{
+    pub fn start(config:&Config)->Result<Self,String>{
+        let track=config.track.ok_or("No channel selected")?;
+        if track>=rust_gpt_lmms::TRACKS{return Err("Invalid insert track".into());}
+        let insert=Insert::start(config)?;let n=insert.tail_frames();
+        Ok(Self{insert,track,frames:vec![rust_gpt_lmms::MixFrame::silence();n],pos:0})
+    }
+    pub fn tail_frames(&self)->usize{self.frames.len()}
+    pub fn frame(&mut self,frame:rust_gpt_lmms::MixFrame)->rust_gpt_lmms::MixFrame{
+        let wet=self.insert.frame(frame.channels[self.track]);
+        let mut delayed=std::mem::replace(&mut self.frames[self.pos],frame);
+        self.pos=(self.pos+1)%self.frames.len();
+        delayed.channels[self.track]=wet;delayed
+    }
+}

@@ -68,3 +68,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC11 master export parity
 - RC10 published and both desktop integration jobs passed. RC11 adds live master preset/native-state recall, wet mix and streaming master WAV export through the same effect block processor, with fixed latency alignment and atomic install. Native fixture verifies sample equivalence, duration and failed export protection. Per-track inserts, realtime instruments, VST3 and hardware validation remain open.
+
+## RC12 channel insert milestone
+- Corrected RC11 preset dialog compile failure. Added one selectable master or post-fader channel native effect with full channel frame delay alignment and latency-compensated stereo export. Multiple simultaneous inserts, native instruments in real time, VST3, native GUI and physical hardware validation remain open.

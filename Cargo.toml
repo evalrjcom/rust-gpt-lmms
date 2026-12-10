@@ -1,6 +1,6 @@
 [package]
 name = "rust-gpt-lmms"
-version = "1.0.0-rc.11"
+version = "1.0.0-rc.12"
 edition = "2021"
 description = "Independent LMMS-inspired music workstation"
 

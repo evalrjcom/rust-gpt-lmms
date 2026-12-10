@@ -446,3 +446,43 @@ pub unsafe fn export_master(path:&Path,index:u32,project:&super::Project,mode:su
     }
     tmp.as_file().sync_all().map_err(|e|e.to_string())?;tmp.persist(output).map_err(|e|e.to_string())?;Ok(())
 }
+
+/// Offline channel insert: preserve channel routing, automation and bus/master
+/// processing. The selected post-fader channel uses the same persistent plugin
+/// block processor as the live insert. All other channels are delayed equally.
+/// # Safety
+/// Only invoke trusted native code in a worker process.
+pub unsafe fn export_channel(path:&Path,index:u32,project:&super::Project,mode:super::Mode,track:usize,output:&Path,settings:Option<&Settings>)->Result<(),String>{
+    if track>=super::TRACKS{return Err("Invalid insert track".into());}
+    project.validate()?;
+    let mut p=project.clone();p.metronome=false;
+    let mut engine=super::LiveSequencer::new(p,mode,false)?;
+    let dir=output.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
+    let mut tmp=tempfile::NamedTempFile::new_in(dir).map_err(|e|e.to_string())?;
+    let wet=settings.map_or(1.,|s|s.wet)as f32;
+    let mut dry=std::collections::VecDeque::<super::MixFrame>::with_capacity(MAX_LATENCY+BLOCK*2);
+    let mut ended=false;let mut actual=0usize;let mut submitted=0usize;let mut processed=0usize;let mut written=0usize;
+    {
+        let mut wav=hound::WavWriter::new(std::io::BufWriter::new(tmp.as_file_mut()),hound::WavSpec{channels:2,sample_rate:super::RATE,bits_per_sample:16,sample_format:hound::SampleFormat::Int}).map_err(|e|e.to_string())?;
+        effect_blocks(path,index,settings,|delay,previous|{
+            if let Some(block)=previous{
+                for &frame in block{
+                    if processed>=delay&&processed-delay<actual{
+                        let mut src=dry.pop_front().ok_or("Channel alignment underflow")?;
+                        for ch in 0..2{src.channels[track][ch]=frame[ch]*wet+src.channels[track][ch]*(1.-wet);}
+                        for v in engine.finish_mix(src){if !v.is_finite(){return Err("Invalid output sample".into());}wav.write_sample((v.clamp(-1.,1.)*i16::MAX as f32).round()as i16).map_err(|e|e.to_string())?;}
+                        written+=1;
+                    }processed+=1;
+                }
+            }
+            if ended&&submitted>=actual+delay{return Ok(None);}
+            let mut block=[[0.;2];BLOCK];let mut real=0;
+            if !ended{for frame in &mut block{match engine.next_mix_frame(){Some(x)=>{let a=x.channels[track];if a.iter().any(|v|!v.is_finite()){return Err("Invalid channel sample".into());}*frame=a;dry.push_back(x);actual+=1;real+=1;},None=>{ended=true;break;}}}}
+            if ended&&real==0&&submitted>=actual+delay{return Ok(None);}
+            submitted+=BLOCK;Ok(Some(block))
+        })?;
+        if written!=actual||!dry.is_empty(){return Err("Channel output duration mismatch".into());}
+        wav.finalize().map_err(|e|e.to_string())?;
+    }
+    tmp.as_file().sync_all().map_err(|e|e.to_string())?;tmp.persist(output).map_err(|e|e.to_string())?;Ok(())
+}

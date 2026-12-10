@@ -363,6 +363,17 @@ impl ProjectSnapshot {
     }
     pub fn project(&self)->&Project { &self.0 }
 }
+/// A post-fader channel frame, before bus and master processing. Routing,
+/// send, click and fade metadata travel with the audio through delay lines.
+#[derive(Clone,Copy)]
+pub struct MixFrame {
+    pub channels:[[f32;2];TRACKS],
+    routes:[u8;TRACKS], sends:[f32;TRACKS],
+    mixer:fx::MixerFx, click:f32, gain:f32, fade:f32,
+}
+impl MixFrame {
+    pub fn silence()->Self{Self{channels:[[0.;2];TRACKS],routes:[0;TRACKS],sends:[0.;TRACKS],mixer:fx::MixerFx::default(),click:0.,gain:0.,fade:0.}}
+}
 pub struct LiveSequencer {
     project: std::sync::Arc<Project>,
     mode: Mode,
@@ -483,8 +494,14 @@ impl LiveSequencer {
         true
     }
     pub fn next_frame(&mut self) -> Option<[f32; 2]> {
+        let frame=self.next_mix_frame()?;
+        Some(self.finish_mix(frame))
+    }
+    /// Advance source and channel DSP by one sample; finish_mix must consume
+    /// the resulting frames in order (possibly after a fixed alignment delay).
+    pub fn next_mix_frame(&mut self) -> Option<MixFrame> {
         if self.remaining == 0 && !self.start_step() { return None; }
-        let mut out = [0.0_f32; 2];
+        let mut mixed=MixFrame::silence();
         let mut channels = [[0.0_f32; 2]; TRACKS];
         for v in &mut self.voices {
             let x = hit(v.voice, v.pitch, v.age as f32 / RATE as f32, v.gate, &mut v.seed, v.synth) * v.velocity;
@@ -494,7 +511,6 @@ impl LiveSequencer {
         self.voices.retain(|v| v.age < v.length);
         for v in &mut self.audio_voices{if let Some(x)=v.clip.sample_at(v.pos){channels[v.track][0]+=x[0]*v.velocity;channels[v.track][1]+=x[1]*v.velocity;}v.pos+=v.speed;}
         self.audio_voices.retain(|v|v.pos<v.clip.frames()as f64);
-        let mut buses=[[0.;2];2];let mut send=[0.;2];
         for i in 0..TRACKS {
             if let Some(sf)=self.soundfonts[i].as_mut(){let x=sf.frame(self.frame);channels[i][0]+=x[0];channels[i][1]+=x[1];}
             let channel_fx=self.project.tracks[i].fx;
@@ -510,14 +526,15 @@ impl LiveSequencer {
                 self.delay[d][ch] = if gain==0.0 {0.0} else {input + delayed[ch] * settings.delay * 0.5};
                 let value = if gain == 0.0 {0.0} else {input + delayed[ch] * settings.delay * 0.55};
                 self.peaks[i] = self.peaks[i].max(value.abs());
-                if channel_fx.bus==0{out[ch]+=value;}else{buses[channel_fx.bus as usize-1][ch]+=value;}
-                send[ch]+=value*channel_fx.reverb_send;
+                mixed.channels[i][ch]=value;
             }
+            mixed.routes[i]=channel_fx.bus;
+            mixed.sends[i]=channel_fx.reverb_send;
         }
-        out=self.rack.mix(out,buses,send,self.project.mixer);
+        mixed.mixer=self.project.mixer;
         self.delay_pos = (self.delay_pos + 1) % (self.delay.len()/TRACKS);
         if self.click_age < (RATE as usize/30) {
-            if self.project.metronome {let t=self.click_age as f32/RATE as f32;let hz=if self.click_accent{1800.}else{1200.};let click=(TAU*hz*t).sin()*(-t*130.).exp()*0.18;out[0]+=click;out[1]+=click;}
+            if self.project.metronome {let t=self.click_age as f32/RATE as f32;let hz=if self.click_accent{1800.}else{1200.};let click=(TAU*hz*t).sin()*(-t*130.).exp()*0.18;mixed.click=click;}
             self.click_age+=1;
         }
         self.remaining -= 1;
@@ -526,7 +543,19 @@ impl LiveSequencer {
         let fade = if !self.looping && self.remaining < 128 && self.next_step >= (if matches!(self.mode, Mode::Song) { self.project.song_bars() } else { 1 }) * STEPS {
             (self.remaining as f32 / 128.0).min(1.0)
         } else { 1.0 };
-        Some([(out[0] * gain).tanh() * fade, (out[1] * gain).tanh() * fade])
+        mixed.gain=gain;mixed.fade=fade;Some(mixed)
+    }
+    /// Mix one aligned post-fader frame through the built-in bus and master DSP.
+    pub fn finish_mix(&mut self,frame:MixFrame)->[f32;2]{
+        let mut out=[0.;2];let mut buses=[[0.;2];2];let mut send=[0.;2];
+        for i in 0..TRACKS{for ch in 0..2{
+            let v=frame.channels[i][ch];let route=frame.routes[i];
+            if route==0{out[ch]+=v;}else{buses[route as usize-1][ch]+=v;}
+            send[ch]+=v*frame.sends[i];
+        }}
+        out=self.rack.mix(out,buses,send,frame.mixer);
+        for x in &mut out{*x=((*x+frame.click)*frame.gain).tanh()*frame.fade;}
+        out
     }
 }
 

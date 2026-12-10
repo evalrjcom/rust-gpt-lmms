@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0-rc.12 — aligned channel insert
+- Fix RC11 preset dialog return type.
+- Split post-fader channel rendering and final mix; delay routing and automation metadata alongside audio.
+- Select a native effect on a channel or master; latency-aligned live and stereo export routing.
+- Regression coverage for unaffected channels, buses, sends and channel output length.
+
+
 ## 1.0.0-rc.11 — live preset recall and master export
 - Load path-free CLAP parameter/native state presets into the explicitly authorized master worker.
 - Wet mix and stereo WAV master export share the persistent float processing path; fixed latency compensation, streamed samples and atomic destination install.

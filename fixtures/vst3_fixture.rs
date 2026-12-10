@@ -19,7 +19,7 @@ impl IPluginFactoryTrait for Factory{
 }
 struct Effect{initialized:Cell<bool>,active:Cell<bool>,processing:Cell<bool>,buses:Cell<u8>,instrument:bool,gain:Cell<f32>,voices:RefCell<[f32;128]>,delay:RefCell<([[f32;2];5],usize)>}
 impl Effect{fn new(instrument:bool)->Self{Self{instrument,gain:Cell::new(0.5),voices:RefCell::new([0.;128]),initialized:Cell::new(false),active:Cell::new(false),processing:Cell::new(false),buses:Cell::new(0),delay:RefCell::new(([[0.;2];5],0))}}}
-impl Class for Effect{type Interfaces=(IComponent,IAudioProcessor);}
+impl Class for Effect{type Interfaces=(IComponent,IAudioProcessor,IEditController);}
 impl IPluginBaseTrait for Effect{
     unsafe fn initialize(&self,host:*mut FUnknown)->tresult{if host.is_null()||self.initialized.replace(true){kResultFalse}else{kResultOk}}
     unsafe fn terminate(&self)->tresult{if self.active.get()||self.processing.get(){return kResultFalse;}self.initialized.set(false);kResultOk}
@@ -39,7 +39,7 @@ impl IComponentTrait for Effect{
         self.active.set(on!=0);if on!=0{*self.delay.borrow_mut()=([[0.;2];5],0);*self.voices.borrow_mut()=[0.;128];}kResultOk
     }
     unsafe fn setState(&self,s:*mut IBStream)->tresult{if s.is_null(){return kInvalidArgument;}let mut b=[0u8;4];let mut n=0;let r=((*(*s).vtbl).read)(s,b.as_mut_ptr().cast(),4,&mut n);if r!=kResultOk||n!=4{return kResultFalse;}let g=f32::from_le_bytes(b);if !g.is_finite()||!(0.0..=1.).contains(&g){return kResultFalse;}self.gain.set(g);kResultOk}
-    unsafe fn getState(&self,_:*mut IBStream)->tresult{kNotImplemented}
+    unsafe fn getState(&self,s:*mut IBStream)->tresult{if s.is_null(){return kInvalidArgument;}let mut b=self.gain.get().to_le_bytes();let mut n=0;let r=((*(*s).vtbl).write)(s,b.as_mut_ptr().cast(),4,&mut n);if r==kResultOk&&n==4{kResultOk}else{kResultFalse}}
 }
 impl IAudioProcessorTrait for Effect{
     unsafe fn setBusArrangements(&self,a:*mut SpeakerArrangement,ni:i32,b:*mut SpeakerArrangement,no:i32)->tresult{if ((self.instrument&&ni==0)||(!self.instrument&&ni==1&&!a.is_null()&&*a==3))&&no==1&&!b.is_null()&&*b==3{kResultOk}else{kResultFalse}}
@@ -51,6 +51,7 @@ impl IAudioProcessorTrait for Effect{
     unsafe fn process(&self,p:*mut ProcessData)->tresult{
         if p.is_null()||!self.processing.get(){return kResultFalse;}let p=&mut *p;
         if p.numInputs!=if self.instrument{0}else{1}||p.numOutputs!=1||p.numSamples<1||p.numSamples>256{return kInvalidArgument;}
+        if !p.inputParameterChanges.is_null(){let changes=p.inputParameterChanges;let n=((*(*changes).vtbl).getParameterCount)(changes);for i in 0..n{let q=((*(*changes).vtbl).getParameterData)(changes,i);if !q.is_null()&&((*(*q).vtbl).getParameterId)(q)==17{let mut offset=0;let mut value=0.;if ((*(*q).vtbl).getPoint)(q,0,&mut offset,&mut value)==kResultOk&&offset==0{self.gain.set(value as f32);}}}}
         if self.instrument{
             if p.inputEvents.is_null(){return kInvalidArgument;}let list=p.inputEvents;let n=((*(*list).vtbl).getEventCount)(list);let mut events=Vec::new();
             for i in 0..n{let mut e:Event=std::mem::zeroed();if ((*(*list).vtbl).getEvent)(list,i,&mut e)!=kResultOk{return kResultFalse;}events.push(e);}
@@ -69,3 +70,22 @@ impl IAudioProcessorTrait for Effect{
 #[cfg(target_os="linux")]#[no_mangle]pub extern "C" fn ModuleExit()->bool{true}
 #[cfg(target_os="windows")]#[no_mangle]pub extern "system" fn InitDll()->bool{true}
 #[cfg(target_os="windows")]#[no_mangle]pub extern "system" fn ExitDll()->bool{true}
+
+impl IEditControllerTrait for Effect{
+    unsafe fn setComponentState(&self,s:*mut IBStream)->tresult{IComponentTrait::setState(self,s)}
+    unsafe fn setState(&self,s:*mut IBStream)->tresult{IComponentTrait::setState(self,s)}
+    unsafe fn getState(&self,s:*mut IBStream)->tresult{IComponentTrait::getState(self,s)}
+    unsafe fn getParameterCount(&self)->i32{1}
+    unsafe fn getParameterInfo(&self,i:i32,p:*mut ParameterInfo)->tresult{
+        if i!=0||p.is_null(){return kInvalidArgument;}*p=std::mem::zeroed();(*p).id=17;(*p).defaultNormalizedValue=0.5;(*p).flags=1;
+        for (i,c)in "Gain".encode_utf16().enumerate(){(*p).title[i]=c;}kResultOk
+    }
+    unsafe fn getParamStringByValue(&self,_:ParamID,_:ParamValue,_:*mut String128)->tresult{kNotImplemented}
+    unsafe fn getParamValueByString(&self,_:ParamID,_:*mut TChar,_:*mut ParamValue)->tresult{kNotImplemented}
+    unsafe fn normalizedParamToPlain(&self,_:ParamID,v:ParamValue)->ParamValue{v}
+    unsafe fn plainParamToNormalized(&self,_:ParamID,v:ParamValue)->ParamValue{v}
+    unsafe fn getParamNormalized(&self,id:ParamID)->ParamValue{if id==17{self.gain.get()as f64}else{0.}}
+    unsafe fn setParamNormalized(&self,id:ParamID,value:ParamValue)->tresult{if id!=17||!value.is_finite()||!(0.0..=1.).contains(&value){return kInvalidArgument;}self.gain.set(value as f32);kResultOk}
+    unsafe fn setComponentHandler(&self,_:*mut IComponentHandler)->tresult{kResultOk}
+    unsafe fn createView(&self,_:FIDString)->*mut IPlugView{ptr::null_mut()}
+}

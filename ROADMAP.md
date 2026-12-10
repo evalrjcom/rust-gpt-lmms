@@ -98,3 +98,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC21 combined native rack milestone
 - Correct RC20 VST3 interface-ID type and test fixture. Combine persistent VST3 effects/instruments, live note blocks, aligned rack WAV/stem export, format-aware saved rack/relink and bounded component state restore in one candidate. Native VST3 controller/editor and state capture, external compatibility, hardware and final packaging verification remain outstanding. Keep one candidate while fixing its CI; no stable label until gates pass.
+
+## RC22 consolidated controller, preset, editor and qualification milestone
+- RC21 verified published with all CI jobs passing. RC22 adds controller lifecycle, connection points, normalized parameter input queues, bounded combined state capture/restore, generic parameter editing, experimental fixed-size embedded VST3 editor and original controller fixture. Package hardware acceptance plan. Continuous automation and richer native editor host services, physical recording alignment, external plugin compatibility and signing remain open; do not declare stable solely from CI fixtures.

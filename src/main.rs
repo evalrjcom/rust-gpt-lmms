@@ -153,6 +153,13 @@ fn plugin_worker()->Option<Result<(),String>>{
             let c=live_insert::Config{path,index:d.index as u32,name:d.name,track:None,instrument:false,vst3:true,held:live_insert::empty_held(),settings:Some(settings),bypass:Arc::new(std::sync::atomic::AtomicBool::new(false)),failed:Arc::new(std::sync::atomic::AtomicBool::new(false))};
             live_insert::Insert::test_fixture(&c)
         })()),
+        Some("--vst3-configure-fixture")=>Some((||{
+            if args.len()!=6{return Err("Invalid configure arguments".into());}
+            let index=args[3].to_str().and_then(|x|x.parse::<i32>().ok()).ok_or("Invalid index")?;
+            let settings=clap_effect::read_json::<clap_effect::Settings>(std::path::Path::new(&args[4]))?;
+            let result=unsafe{rust_gpt_lmms::vst3_effect::configure(std::path::Path::new(&args[2]),index,&settings,|_,params|{if !params.iter().any(|p|p.id==17){return Err("Missing fixture parameter".into());}Ok(Some(vec![(17,0.25)]))})}?.ok_or("Fixture cancelled")?;
+            clap_effect::save_settings(std::path::Path::new(&args[5]),&result)
+        })()),
         Some("--vst3-scan")=>Some((||{if args.len()!=4{return Err("Invalid VST3 scan arguments".into());}
             let list=unsafe{rust_gpt_lmms::vst3_effect::scan(std::path::Path::new(&args[2]))}?;
             std::fs::write(&args[3],serde_json::to_vec(&list).map_err(|e|e.to_string())?).map_err(|e|e.to_string())})()),
@@ -479,19 +486,57 @@ fn plugin_editor_worker(fixture:bool)->Result<(),String>{
     };
     if let Some(s)=result{clap_effect::save_settings(output,&s)?;}Ok(())
 }
+#[inline(never)]
+fn vst3_editor_worker()->Result<(),String>{
+    use vst3::{ComPtr,Steinberg::{IPlugView,IPlugViewTrait,ViewRect,kResultOk}};
+    use rust_gpt_lmms::{clap_effect,vst3_effect};
+    let args:Vec<_>=std::env::args_os().collect();if args.len()!=6{return Err("Invalid VST3 editor arguments".into());}
+    let path=std::path::Path::new(&args[2]);let index=args[3].to_str().and_then(|v|v.parse::<i32>().ok()).ok_or("Invalid VST3 index")?;
+    let settings=clap_effect::read_json::<clap_effect::Settings>(std::path::Path::new(&args[4]))?;
+    let _application=app::App::default().with_scheme(app::Scheme::Gtk);
+    let result=unsafe{vst3_effect::configure(path,index,&settings,|controller,params|{
+        let choice=dialog::choice2_default("VST3 stopped-transport editor","Cancel","Parameter values","Native window");
+        if choice==Some(1){
+            let labels=params.iter().take(24).map(|p|format!("{}: {} = {:.4} ({} steps)",p.id,p.name,p.value,p.steps)).collect::<Vec<_>>().join("\n");
+            let Some(text)=dialog::input_default(&format!("Enter normalized ID=value pairs (0–1).\n{labels}"),"")else{return Ok(None);};
+            let mut values=Vec::new();for x in text.split(',').map(str::trim).filter(|x|!x.is_empty()){
+                let (id,v)=x.split_once('=').ok_or("Use ID=value pairs")?;values.push((id.trim().parse::<u32>().map_err(|_|"Invalid parameter ID")?,v.trim().parse::<f64>().map_err(|_|"Invalid value")?));}
+            return Ok(Some(values));
+        }
+        if choice!=Some(2){return Ok(None);}
+        use vst3::Steinberg::Vst::IEditControllerTrait;
+        let view=ComPtr::<IPlugView>::from_raw(controller.createView(b"editor\0".as_ptr().cast())).ok_or("Plugin has no native editor")?;
+        #[cfg(target_os="windows")]let api=b"HWND\0";
+        #[cfg(not(target_os="windows"))]let api=b"X11EmbedWindowID\0";
+        if view.isPlatformTypeSupported(api.as_ptr().cast())!=kResultOk{return Err("Plugin does not support this native window platform".into());}
+        let mut rect:ViewRect=std::mem::zeroed();if view.getSize(&mut rect)!=kResultOk{return Err("Cannot obtain plugin editor size".into());}
+        let w=rect.right.saturating_sub(rect.left);let h=rect.bottom.saturating_sub(rect.top);
+        if !(64..=1600).contains(&w)||!(64..=1000).contains(&h){return Err("Unsupported native editor dimensions".into());}
+        let (tx,rx)=app::channel::<bool>();let mut controls=Window::new(60,60,400,82,"VST3 editor controls");
+        let mut apply=Button::new(10,12,185,48,"Apply");apply.set_callback(move |_|tx.send(true));
+        let mut cancel=Button::new(205,12,185,48,"Cancel");cancel.set_callback(move |_|tx.send(false));controls.end();controls.set_callback(move |_|tx.send(false));
+        let mut window=Window::new(80,175,w,h,"VST3 native editor");window.end();window.set_callback(move |_|tx.send(false));window.show();controls.show();app::check();
+        let parent=window.raw_handle()as *mut std::ffi::c_void;
+        if view.attached(parent,api.as_ptr().cast())!=kResultOk{window.hide();controls.hide();return Err("Native editor attachment failed".into());}
+        let accepted=loop{app::check();if let Some(value)=rx.recv(){break value;}std::thread::sleep(Duration::from_millis(8));};
+        let removed=view.removed();window.hide();controls.hide();if removed!=kResultOk{return Err("Native editor removal failed".into());}
+        Ok(if accepted{Some(Vec::new())}else{None})
+    })}?;
+    if let Some(result)=result{clap_effect::save_settings(std::path::Path::new(&args[5]),&result)?;}Ok(())
+}
 fn edit_native_config(c:&live_insert::Config)->Result<Option<rust_gpt_lmms::clap_effect::Settings>,String>{
-    if c.vst3{return Err("VST3 native controller/editor not implemented; use component-state preset recall".into());}
     use std::ffi::OsStr;use rust_gpt_lmms::clap_effect;
     let input=c.settings.as_ref().ok_or("Missing linked plugin settings")?;
     let tmp=tempfile::tempdir().map_err(|e|e.to_string())?;let old=tmp.path().join("old.json");let new=tmp.path().join("new.json");
     clap_effect::save_settings(&old,input)?;let index=c.index.to_string();
-    run_worker_timeout(&[OsStr::new("--clap-editor"),c.path.as_os_str(),OsStr::new(&index),old.as_os_str(),new.as_os_str()],600)?;
+    run_worker_timeout(&[OsStr::new(if c.vst3{"--vst3-editor"}else{"--clap-editor"}),c.path.as_os_str(),OsStr::new(&index),old.as_os_str(),new.as_os_str()],600)?;
     if !new.is_file(){return Ok(None);}
     let result:clap_effect::Settings=clap_effect::read_json(&new)?;result.validate()?;
     if result.plugin_id!=input.plugin_id||result.wet!=input.wet{return Err("Editor returned incompatible settings".into());}Ok(Some(result))
 }
 fn main() {
     let command=std::env::args_os().nth(1);
+    if command.as_deref().is_some_and(|v|v=="--vst3-editor"){if let Err(e)=vst3_editor_worker(){eprintln!("VST3 editor: {e}");std::process::exit(1);}return;}
     if command.as_deref().is_some_and(|v|v=="--clap-editor"||v=="--clap-editor-fixture"){
         if let Err(e)=plugin_editor_worker(command.as_deref().is_some_and(|v|v=="--clap-editor-fixture")){eprintln!("Editor: {e}");std::process::exit(1);}return;
     }
@@ -531,7 +576,7 @@ fn desktop_main(){
     let mut capture:Option<(usize,usize,bool,devices::Capture,Option<Sink>)>=None;
     let mut export:Option<export_job::Job>=None;
     let mut midi_input:Option<midir::MidiInputConnection<()>>=None;
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC21");
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC22");
     win.set_color(c(BG));
     let mut viewport=fltk::group::Scroll::new(0,0,1120,768,"");
     viewport.set_type(fltk::group::ScrollType::Both);
@@ -1164,7 +1209,7 @@ fn desktop_main(){
             }
             refresh(&st,&mut selected,&mut voice,&mut gain,&mut pan,&mut mute,&mut solo,&mut bpm,&mut master);
             pattern.set_value(st.p.preview as i32);page.set_value(st.page as i32);track_page.set_value(st.track_page as i32);pitch_page.set_value(st.pitch_page as i32);swing.set_value(st.p.swing as f64);metro.set_value(st.p.metronome);
-            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC21 *"}else{"Rust GPT LMMS — 1.0 RC21"});
+            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC22 *"}else{"Rust GPT LMMS — 1.0 RC22"});
             drop(st); editor.redraw();
         }
     }

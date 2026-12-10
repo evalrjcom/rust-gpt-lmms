@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.22 — consolidated VST3 controller/editor and qualification
+- VST3 controller discovery, initialization and connections; normalized parameter queues and bounded combined preset state.
+- Stopped-transport generic and experimental fixed-size native editor; apply/cancel project settings.
+- Native controller round-trip and parameter delivery fixture; packaged hardware acceptance protocol.
+
+
 ## 1.0.0-rc.21 — combined VST3 rack
 - Correct interface ID pointer signedness and fixture identity comparison.
 - Persistent VST3 effect and instrument workers with sample-offset events, shared latency-aligned native rack and export.

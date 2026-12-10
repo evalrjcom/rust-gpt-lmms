@@ -137,8 +137,137 @@ impl IBStreamTrait for StateStream{
     }
     unsafe fn tell(&self,out:*mut i64)->tresult{if out.is_null(){return kInvalidArgument;}*out=self.0.borrow().1 as i64;kResultOk}
 }
+
+// The host owns input parameter queues throughout each process invocation.
+// No native pointers or borrowed buffers escape the worker.
+struct ParamQueue{ id:ParamID, value:ParamValue }
+impl Class for ParamQueue{type Interfaces=(IParamValueQueue,);}
+impl IParamValueQueueTrait for ParamQueue{
+    unsafe fn getParameterId(&self)->ParamID{self.id}
+    unsafe fn getPointCount(&self)->i32{1}
+    unsafe fn getPoint(&self,i:i32,offset:*mut i32,value:*mut ParamValue)->tresult{
+        if i!=0||offset.is_null()||value.is_null(){return kInvalidArgument;}*offset=0;*value=self.value;kResultOk
+    }
+    unsafe fn addPoint(&self,_:i32,_:ParamValue,_:*mut i32)->tresult{kNotImplemented}
+}
+struct Changes(Vec<ComPtr<IParamValueQueue>>);
+impl Class for Changes{type Interfaces=(IParameterChanges,);}
+impl IParameterChangesTrait for Changes{
+    unsafe fn getParameterCount(&self)->i32{self.0.len()as i32}
+    unsafe fn getParameterData(&self,i:i32)->*mut IParamValueQueue{if i<0{return ptr::null_mut();}self.0.get(i as usize).map_or(ptr::null_mut(),|p|p.as_ptr())}
+    unsafe fn addParameterData(&self,_:*const ParamID,_:*mut i32)->*mut IParamValueQueue{ptr::null_mut()}
+}
+fn changes(values:&[(u32,f64)])->Result<ComPtr<IParameterChanges>,String>{
+    let mut queues=Vec::with_capacity(values.len());for &(id,value) in values{queues.push(ComWrapper::new(ParamQueue{id,value}).to_com_ptr::<IParamValueQueue>().ok_or("Queue creation failed")?);}
+    ComWrapper::new(Changes(queues)).to_com_ptr::<IParameterChanges>().ok_or("Parameter changes creation failed".into())
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct Parameter{pub id:u32,pub name:String,pub value:f64,pub steps:i32}
+struct Handler(RefCell<Vec<(u32,f64)>>);
+impl Class for Handler{type Interfaces=(IComponentHandler,);}
+impl IComponentHandlerTrait for Handler{
+    unsafe fn beginEdit(&self,_:ParamID)->tresult{kResultOk}
+    unsafe fn performEdit(&self,id:ParamID,value:ParamValue)->tresult{
+        if !value.is_finite()||!(0.0..=1.).contains(&value){return kInvalidArgument;}
+        let mut edits=self.0.borrow_mut();if let Some(x)=edits.iter_mut().find(|x|x.0==id){x.1=value;}else if edits.len()<256{edits.push((id,value));}else{return kResultFalse;}kResultOk
+    }
+    unsafe fn endEdit(&self,_:ParamID)->tresult{kResultOk}
+    unsafe fn restartComponent(&self,_:i32)->tresult{kNotImplemented}
+}
+struct Controller{raw:ComPtr<IEditController>,separate:bool,connected:Option<(ComPtr<IConnectionPoint>,ComPtr<IConnectionPoint>)>,handler:ComWrapper<Handler>}
+impl Drop for Controller{fn drop(&mut self){unsafe{
+    let _=self.raw.setComponentHandler(ptr::null_mut());
+    if let Some((a,b))=self.connected.take(){let _=a.disconnect(b.as_ptr());let _=b.disconnect(a.as_ptr());}
+    if self.separate{let _=self.raw.terminate();}
+}}}
+unsafe fn controller(component:&ComPtr<IComponent>,factory:&ComPtr<IPluginFactory>,host:&ComPtr<IHostApplication>)->Result<Option<Controller>,String>{
+    let (raw,separate)=if let Some(c)=component.cast::<IEditController>(){(c,false)}else{
+        let mut id:TUID=[0;16];if component.getControllerClassId(&mut id)!=kResultOk{return Ok(None);}
+        let mut raw:*mut IEditController=ptr::null_mut();
+        ok(factory.createInstance(id.as_ptr(),IEditController::IID.as_ptr().cast(),(&mut raw as *mut *mut IEditController).cast()),"create controller")?;
+        let c=ComPtr::from_raw(raw).ok_or("Null VST3 controller")?;ok(c.initialize(host.as_ptr().cast()),"initialize controller")?;(c,true)
+    };
+    let handler=ComWrapper::new(Handler(RefCell::new(Vec::new())));
+    let mut result=Controller{raw,separate,connected:None,handler};
+    let h=result.handler.to_com_ptr::<IComponentHandler>().ok_or("Handler creation failed")?;
+    ok(result.raw.setComponentHandler(h.as_ptr()),"set component handler")?;
+    if separate{if let (Some(a),Some(b))=(component.cast::<IConnectionPoint>(),result.raw.cast::<IConnectionPoint>()){
+        ok(a.connect(b.as_ptr()),"connect component")?;if let Err(e)=ok(b.connect(a.as_ptr()),"connect controller"){let _=a.disconnect(b.as_ptr());return Err(e);}result.connected=Some((a,b));
+    }}
+    Ok(Some(result))
+}
+unsafe fn parameters(c:&IEditController)->Result<Vec<Parameter>,String>{
+    let n=c.getParameterCount();if !(0..=16384).contains(&n){return Err("Invalid VST3 parameter count".into());}
+    let mut out=Vec::new();
+    for i in 0..n{let mut info:ParameterInfo=std::mem::zeroed();if c.getParameterInfo(i,&mut info)!=kResultOk{continue;}
+        // SDK read-only (bit 1), hidden (bit 4). Only writable visible values.
+        if info.flags&18!=0||info.stepCount<0{continue;}
+        let value=c.getParamNormalized(info.id);
+        if !value.is_finite()||!(0.0..=1.).contains(&value)||out.iter().any(|p:&Parameter|p.id==info.id){continue;}
+        let name=String::from_utf16_lossy(&info.title[..info.title.iter().position(|&x|x==0).unwrap_or(info.title.len())]);
+        out.push(Parameter{id:info.id,name,value,steps:info.stepCount});if out.len()==256{break;}
+    }Ok(out)
+}
+fn check_values(values:&[(u32,f64)],params:&[Parameter])->Result<(),String>{
+    for &(id,v) in values{let p=params.iter().find(|p|p.id==id).ok_or("Unknown or non-writable VST3 parameter")?;
+        if !v.is_finite()||!(0.0..=1.).contains(&v)||p.steps>0&&(v*p.steps as f64-(v*p.steps as f64).round()).abs()>1e-6{return Err(format!("Invalid normalized value for {}",p.name));}
+    }Ok(())
+}
+// Legacy RC21 state is raw component bytes. New envelope is bounded to one
+// MiB including both streams. A magic header distinguishes formats.
+const STATE_MAGIC:&[u8;8]=b"RGMVST3\x01";
+fn unpack_state(encoded:&str)->Result<(Vec<u8>,Option<Vec<u8>>),String>{
+    let b=STANDARD.decode(encoded).map_err(|_|"Invalid VST3 state encoding")?;if b.len()>STATE_LIMIT{return Err("VST3 state too large".into());}
+    if !b.starts_with(STATE_MAGIC){return Ok((b,None));}
+    if b.len()<16{return Err("Truncated VST3 state envelope".into());}
+    let n=u32::from_le_bytes(b[8..12].try_into().unwrap())as usize;let m=u32::from_le_bytes(b[12..16].try_into().unwrap())as usize;
+    if 16usize.checked_add(n).and_then(|x|x.checked_add(m))!=Some(b.len()){return Err("Invalid VST3 state lengths".into());}
+    Ok((b[16..16+n].to_vec(),if m==0{None}else{Some(b[16+n..].to_vec())}))
+}
+fn pack_state(component:Vec<u8>,controller:Option<Vec<u8>>)->Result<String,String>{
+    let c=controller.unwrap_or_default();if component.len()+c.len()+16>STATE_LIMIT{return Err("Combined VST3 state exceeds 1 MiB".into());}
+    let mut b=Vec::with_capacity(16+component.len()+c.len());b.extend_from_slice(STATE_MAGIC);b.extend_from_slice(&(component.len()as u32).to_le_bytes());b.extend_from_slice(&(c.len()as u32).to_le_bytes());b.extend(component);b.extend(c);Ok(STANDARD.encode(b))
+}
+fn state_input(bytes:Vec<u8>)->Result<ComPtr<IBStream>,String>{ComWrapper::new(StateStream(RefCell::new((bytes,0)))).to_com_ptr::<IBStream>().ok_or("State stream creation failed".into())}
+unsafe fn capture_state(mut get:impl FnMut(*mut IBStream)->tresult)->Result<Option<Vec<u8>>,String>{
+    let stream=ComWrapper::new(StateStream(RefCell::new((Vec::new(),0))));let p=stream.to_com_ptr::<IBStream>().ok_or("State stream creation failed")?;
+    let status=get(p.as_ptr());if status==kNotImplemented{return Ok(None);}ok(status,"capture state")?;
+    let bytes=stream.0.borrow().0.clone();Ok(Some(bytes))
+}
+unsafe fn sync_controller(component:&ComPtr<IComponent>,c:&Controller,stored:Option<Vec<u8>>,values:&[(u32,f64)])->Result<(),String>{
+    if let Some(bytes)=capture_state(|s|component.getState(s))?{
+        let stream=state_input(bytes)?;let status=c.raw.setComponentState(stream.as_ptr());if status!=kNotImplemented{ok(status,"sync controller state")?;}
+    }
+    if let Some(bytes)=stored{let stream=state_input(bytes)?;ok(c.raw.setState(stream.as_ptr()),"restore controller state")?;}
+    check_values(values,&parameters(&c.raw)?)?;for &(id,value) in values{ok(c.raw.setParamNormalized(id,value),"set controller parameter")?;}Ok(())
+}
+/// Edit/inspect on a stopped, explicitly authorized component. The callback
+/// can use its native editor view or a generic parameter dialog. Capture
+/// opaque state plus normalized parameter values only after Apply.
+pub unsafe fn configure(path:&Path,index:i32,settings:&Settings,mut edit:impl FnMut(&ComPtr<IEditController>,&[Parameter])->Result<Option<Vec<(u32,f64)>>,String>)->Result<Option<Settings>,String>{
+    validate_settings(settings,false)?;
+    let module=Module::open(path)?;let factory=module.factory()?;
+    let (_,cid)=classes(&factory)?.into_iter().find(|(d,_)|d.index==index&&d.id==settings.plugin_id).ok_or("VST3 class identity changed")?;
+    let host=ComWrapper::new(Host).to_com_ptr::<IHostApplication>().ok_or("Host creation failed")?;
+    let mut raw:*mut IComponent=ptr::null_mut();ok(factory.createInstance(cid.as_ptr(),IComponent::IID.as_ptr().cast(),(&mut raw as *mut *mut IComponent).cast()),"create component")?;
+    let component=ComPtr::from_raw(raw).ok_or("VST3 component null")?;ok(component.initialize(host.as_ptr().cast()),"initialize")?;
+    let instance=Instance{component,processor:None,active:false,processing:false,buses:[false;2],event_bus:false};
+    let mut stored=None;if let Some(s)=&settings.native_state{let (bytes,c)=unpack_state(s)?;let stream=state_input(bytes)?;ok(instance.component.setState(stream.as_ptr()),"restore component state")?;stored=c;}
+    let c=controller(&instance.component,&factory,&host)?.ok_or("Plugin exposes no edit controller")?;
+    sync_controller(&instance.component,&c,stored,&settings.values)?;
+    let initial=parameters(&c.raw)?;let Some(edits)=edit(&c.raw,&initial)?else{return Ok(None);};
+    // Capture normalized changes reported by GUI callbacks, not only getParamNormalized.
+    let mut values=parameters(&c.raw)?.into_iter().map(|p|(p.id,p.value)).collect::<Vec<_>>();
+    for (id,value) in c.handler.0.borrow().iter().copied().chain(edits){if let Some(v)=values.iter_mut().find(|v|v.0==id){v.1=value;}else{return Err("Editor reported unknown parameter".into());}}
+    check_values(&values,&initial)?;
+    for &(id,value) in &values{ok(c.raw.setParamNormalized(id,value),"apply controller value")?;}
+    let component=capture_state(|s|instance.component.getState(s))?;
+    let controller_state=capture_state(|s|c.raw.getState(s))?;
+    let native_state=match component{Some(bytes)=>Some(pack_state(bytes,controller_state)?),None=>{if controller_state.is_some(){return Err("Controller state cannot be persisted without component state".into());}None}};
+    let result=Settings{plugin_id:settings.plugin_id.clone(),values,wet:settings.wet,native_state};result.validate()?;Ok(Some(result))
+}
 pub fn validate_settings(s:&Settings,instrument:bool)->Result<(),String>{
-    s.validate()?;if s.plugin_id.len()!=32||!s.plugin_id.bytes().all(|b|b.is_ascii_hexdigit())||!s.values.is_empty()||instrument&&s.wet!=1.{return Err("Invalid VST3 settings (component state only)".into());}Ok(())
+    s.validate()?;if s.plugin_id.len()!=32||!s.plugin_id.bytes().all(|b|b.is_ascii_hexdigit())||s.values.iter().any(|(_,v)|!(0.0..=1.).contains(v))||instrument&&s.wet!=1.{return Err("Invalid VST3 settings".into());}Ok(())
 }
 /// # Safety
 /// Trusted plugin only; load/process on a native worker. A persistent processor
@@ -153,11 +282,12 @@ pub unsafe fn blocks(path:&Path,index:i32,settings:&Settings,instrument:bool,rea
     let component=ComPtr::from_raw(raw).ok_or("VST3 component null")?;
     ok(component.initialize(host.as_ptr().cast()),"initialize")?;
     let mut instance=Instance{component,processor:None,active:false,processing:false,buses:[false;2],event_bus:false};
-    if let Some(state)=&settings.native_state{let bytes=STANDARD.decode(state).map_err(|_|"Invalid component state")?;
-        if bytes.len()>STATE_LIMIT{return Err("VST3 state too large".into());}
-        let stream=ComWrapper::new(StateStream(RefCell::new((bytes,0)))).to_com_ptr::<IBStream>().ok_or("State stream creation failed")?;
-        ok(instance.component.setState(stream.as_ptr()),"restore component state")?;
-    }
+    let mut stored=None;
+    if let Some(state)=&settings.native_state{let (bytes,c)=unpack_state(state)?;let stream=state_input(bytes)?;ok(instance.component.setState(stream.as_ptr()),"restore component state")?;stored=c;}
+    let controller=controller(&instance.component,&factory,&host)?;
+    if let Some(c)=&controller{sync_controller(&instance.component,c,stored,&settings.values)?;}
+    else if stored.is_some()||!settings.values.is_empty(){return Err("Saved VST3 settings require an edit controller".into());}
+    let initial=changes(&settings.values)?;let mut first=true;
     instance.processor=Some(instance.component.cast::<IAudioProcessor>().ok_or("No VST3 audio processor")?);
     let p=instance.processor.as_ref().unwrap();
     let inputs=if instrument{0}else{1};
@@ -189,6 +319,7 @@ pub unsafe fn blocks(path:&Path,index:i32,settings:&Settings,instrument:bool,rea
         let mut output=AudioBusBuffers{numChannels:2,silenceFlags:0,__field0:AudioBusBuffers__type0{channelBuffers32:bp.as_mut_ptr()}};
         let mut data:ProcessData=std::mem::zeroed();data.processMode=mode;data.symbolicSampleSize=0;data.numSamples=N as i32;data.numInputs=inputs;data.numOutputs=1;
         data.inputs=if instrument{ptr::null_mut()}else{&mut input};data.outputs=&mut output;data.inputEvents=if instrument{events.as_ptr()}else{ptr::null_mut()};
+        if first&&!settings.values.is_empty(){data.inputParameterChanges=initial.as_ptr();}first=false;
         ok(p.process(&mut data),"process")?;
         if p.getLatencySamples()as usize!=delay{return Err("Dynamic VST3 latency unsupported".into());}
         let mut result=[[0.;2];N];

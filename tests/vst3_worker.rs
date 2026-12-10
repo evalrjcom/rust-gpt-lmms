@@ -39,3 +39,20 @@ use rust_gpt_lmms::{clap_effect::{read_pcm,write_pcm,read_json},vst3_effect::Des
     while let Some(mut frame)=engine.next_mix_frame(){let amp=(engine.native_notes_for(0).iter().map(|v|*v as f32/127.).sum::<f32>()*0.125).min(1.);frame.channels[0]=frame.channel_gain[0].map(|g|g*amp);expected.extend(engine.finish_mix(frame).map(|v|(v.clamp(-1.,1.)*i16::MAX as f32).round()as i16));}
     assert_eq!(actual.len(),expected.len());assert!(actual.iter().zip(expected).all(|(a,b)|(*a as i32-b as i32).abs()<=1));
 }
+
+#[test]fn controller_preset_roundtrip_and_first_block_parameter(){
+    use rust_gpt_lmms::clap_effect::{Settings,save_settings,NoteEvent,write_note_block,read_block};
+    use std::{io::Read,process::{Command,Stdio}};
+    let Some(path)=std::env::var_os("RGM_VST3_FIXTURE")else{return;};let path=std::fs::canonicalize(path).unwrap();let tmp=tempfile::tempdir().unwrap();
+    let app=env!("CARGO_BIN_EXE_rust-gpt-lmms");let scan=tmp.path().join("scan.json");let input=tmp.path().join("in.json");let preset=tmp.path().join("out.json");
+    assert!(Command::new(app).arg("--vst3-scan").arg(&path).arg(&scan).status().unwrap().success());
+    let list:Vec<Descriptor>=read_json(&scan).unwrap();let original=Settings{plugin_id:list[1].id.clone(),values:Vec::new(),wet:1.,native_state:None};save_settings(&input,&original).unwrap();
+    assert!(Command::new(app).arg("--vst3-configure-fixture").arg(&path).arg("1").arg(&input).arg(&preset).status().unwrap().success());
+    let mut s:Settings=read_json(&preset).unwrap();assert_eq!(s.values,vec![(17,0.25)]);assert!(s.native_state.is_some());
+    // Override captured state with a normalized processor parameter event.
+    s.values=vec![(17,0.75)];save_settings(&preset,&s).unwrap();
+    let mut child=Command::new(app).arg("--vst3-instrument-stream").arg(&path).arg("1").arg(&preset).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut tx=child.stdin.take().unwrap();let mut rx=child.stdout.take().unwrap();let mut hello=[0;8];rx.read_exact(&mut hello).unwrap();
+    write_note_block(&mut tx,&[NoteEvent{time:0,key:60,velocity:127}]).unwrap();assert_eq!(read_block(&mut rx).unwrap().unwrap()[0],[0.375;2]);
+    drop(tx);assert!(child.wait().unwrap().success());
+}

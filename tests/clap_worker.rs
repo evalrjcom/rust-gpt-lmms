@@ -7,7 +7,7 @@ fn fixture_worker_lifecycle_and_audio(){
     let listing=temp.path().join("list.json");let input=temp.path().join("input.raw");let output=temp.path().join("out.raw");
     let app=env!("CARGO_BIN_EXE_rust-gpt-lmms");
     assert!(std::process::Command::new(app).arg("--clap-scan").arg(&path).arg(&listing).status().unwrap().success());
-    let d:Vec<Descriptor>=serde_json::from_slice(&std::fs::read(listing).unwrap()).unwrap();assert_eq!(d[0].id,"org.rgm.fixture.gain");
+    let d:Vec<Descriptor>=serde_json::from_slice(&std::fs::read(listing).unwrap()).unwrap();assert_eq!(d[0].id,"org.rgm.fixture.gain");assert_eq!(d[1].id,"org.rgm.fixture.instrument");
     let pcm=vec![[20000,-16000];777];write_pcm(&input,&pcm).unwrap();
     assert!(std::process::Command::new(app).arg("--clap-render").arg(&path).arg("0").arg(&input).arg(&output).status().unwrap().success());
     assert_eq!(read_pcm(&output).unwrap(),vec![[10000,-8000];777]);
@@ -29,4 +29,19 @@ fn fixture_worker_lifecycle_and_audio(){
     config.native_state=None;config.values=vec![(17,10.)];rust_gpt_lmms::clap_effect::save_settings(&settings,&config).unwrap();
     assert!(!std::process::Command::new(app).arg("--clap-render").arg(&path).arg("0").arg(&input).arg(&output).arg(&settings).status().unwrap().success());
     assert!(!std::process::Command::new(app).arg("--clap-render").arg(&path).arg("99").arg(&input).arg(&output).status().unwrap().success());
+}
+
+#[test]fn fixture_instrument_renders_timed_notes(){
+    use rust_gpt_lmms::{Pattern,ROOT_ROW,clap_effect::InstrumentRequest};
+    let Some(path)=std::env::var_os("RGM_CLAP_FIXTURE")else{return;};
+    let path=std::fs::canonicalize(path).unwrap();let tmp=tempfile::tempdir().unwrap();
+    let req=tmp.path().join("pattern.json");let out=tmp.path().join("instrument.raw");let mut p=Pattern::default();
+    p.notes[ROOT_ROW][1]=true;p.lengths[ROOT_ROW][1]=2;p.velocities[ROOT_ROW][1]=127;
+    p.notes[ROOT_ROW+4][1]=true;p.lengths[ROOT_ROW+4][1]=1;p.velocities[ROOT_ROW+4][1]=127;
+    std::fs::write(&req,serde_json::to_vec(&InstrumentRequest{pattern:p,bpm:120,swing:0.2}).unwrap()).unwrap();
+    let app=env!("CARGO_BIN_EXE_rust-gpt-lmms");
+    assert!(std::process::Command::new(app).arg("--clap-instrument").arg(&path).arg("1").arg(&req).arg(&out).status().unwrap().success());
+    let x=read_pcm(&out).unwrap();assert_eq!(x.len(),88200);assert!(x[..6615].iter().all(|v|*v==[0,0]));
+    assert_eq!(x[6615],[ -16384,-16384]);assert_eq!(x[11026],[8192,8192]);assert!(x[17639..].iter().all(|v|*v==[0,0]));
+    assert!(!std::process::Command::new(app).arg("--clap-instrument").arg(&path).arg("0").arg(&req).arg(&out).status().unwrap().success());
 }

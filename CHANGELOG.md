@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.9 — offline CLAP instruments
+- Render selected patterns through a trusted stereo CLAP instrument into an undoable audio clip.
+- Sample-offset note events, note length, velocity, swing, and fixed latency alignment.
+- Original instrument fixture and timing/polyphony regression tests.
+
+
 ## 1.0.0-rc.8 — native CLAP state and fixed latency
 - Bounded native state save/load, backward-compatible presets and explicit state trust confirmation.
 - Offline fixed latency compensation for wet/dry processing; reject changing or excessive latency.

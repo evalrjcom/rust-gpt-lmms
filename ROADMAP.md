@@ -59,3 +59,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC8 native state and latency
 - Offline CLAP state stream save/load, bounded path-free preset embedding and fixed latency compensation. Native plugin state is loaded only after explicit selection and trust approval. Fixture uses seven samples of latency and tests state recall and exact alignment. Dynamic latency, effect tails, live inserts/instruments and VST3 remain open.
+
+## RC9 instrument milestone
+- RC8 published with both desktop CI jobs successful. RC9 adds offline CLAP instrument pattern rendering, polyphonic note events and swing timing, with fixture tests. No realtime native instrument or insert host yet. VST3 and hardware validation remain open.

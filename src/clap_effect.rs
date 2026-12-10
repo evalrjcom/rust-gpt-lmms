@@ -4,10 +4,10 @@
 //! This is not a sandbox, a real-time insert host, or a general CLAP instrument host.
 use clap_sys::{
     audio_buffer::clap_audio_buffer, entry::clap_plugin_entry,
-    events::{clap_event_header,clap_input_events,clap_output_events,clap_event_param_value,CLAP_CORE_EVENT_SPACE_ID,CLAP_EVENT_PARAM_VALUE},
+    events::{clap_event_header,clap_input_events,clap_output_events,clap_event_param_value,clap_event_note,CLAP_CORE_EVENT_SPACE_ID,CLAP_EVENT_PARAM_VALUE,CLAP_EVENT_NOTE_ON,CLAP_EVENT_NOTE_OFF},
     ext::params::{clap_plugin_params,clap_param_info,CLAP_PARAM_IS_READONLY,CLAP_PARAM_IS_STEPPED,CLAP_PARAM_IS_HIDDEN},
     ext::audio_ports::{clap_audio_port_info,clap_plugin_audio_ports},
-    ext::{state::clap_plugin_state,latency::clap_plugin_latency},
+    ext::{state::clap_plugin_state,latency::clap_plugin_latency,note_ports::{clap_plugin_note_ports,clap_note_port_info,CLAP_NOTE_DIALECT_CLAP}},
     stream::{clap_istream,clap_ostream},
     factory::plugin_factory::clap_plugin_factory, host::clap_host,
     plugin::clap_plugin, process::{clap_process,CLAP_PROCESS_ERROR},
@@ -258,4 +258,84 @@ pub fn read_pcm(path:&Path)->Result<Vec<[i16;2]>,String>{
     std::fs::File::open(path).map_err(|e|e.to_string())?.take(size+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
     if bytes.len()!=size as usize{return Err("PCM file changed size".into());}
     Ok(bytes.chunks_exact(4).map(|x|[i16::from_le_bytes([x[0],x[1]]),i16::from_le_bytes([x[2],x[3]])]).collect())
+}
+
+/// A bounded one-bar instrument render request. No executable path is serialized.
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct InstrumentRequest{pub pattern:super::Pattern,pub bpm:u16,pub swing:f32}
+impl InstrumentRequest{
+    fn schedule(&self)->Result<(usize,Vec<(usize,clap_event_note)>),String>{
+        use super::{STEPS,PITCHES,LOW_NOTE,ROOT_ROW,RATE};
+        if !self.pattern.validate()||!(40..=240).contains(&self.bpm)||!self.swing.is_finite()||!(0.0..=0.45).contains(&self.swing){return Err("Invalid instrument pattern or tempo".into());}
+        let step_frames=RATE as f64*60./self.bpm as f64/4.;
+        let boundary=|step:usize|((step as f64+if step%2==1{self.swing as f64}else{0.})*step_frames).round()as usize;
+        let mut notes=Vec::new();let mut id=0i32;
+        for s in 0..STEPS{for row in 0..PITCHES{
+            if !self.pattern.notes[row][s]&&!(row==ROOT_ROW&&self.pattern.steps[s]){continue;}
+            let length=self.pattern.lengths[row][s].max(1)as usize;
+            let end=(s+length).min(STEPS);
+            let vel=self.pattern.velocities[row][s];let velocity=if vel==0{100.}else{vel as f64}/127.;
+            // End at least one sample before the next boundary; the final note-off
+            // must be delivered inside the rendered bar.
+            let start=boundary(s);let stop=boundary(end).saturating_sub(1).max(start+1);
+            for (frame,kind,v) in [(start,CLAP_EVENT_NOTE_ON,velocity),(stop,CLAP_EVENT_NOTE_OFF,0.)]{
+                notes.push((frame,clap_event_note{header:clap_event_header{size:std::mem::size_of::<clap_event_note>()as u32,time:0,space_id:CLAP_CORE_EVENT_SPACE_ID,type_:kind,flags:0},note_id:id,port_index:0,channel:0,key:(LOW_NOTE as usize+row)as i16,velocity:v}));
+            }id+=1;
+        }}
+        if notes.is_empty(){return Err("Selected pattern has no notes".into());}
+        notes.sort_by_key(|(frame,n)|(*frame,n.header.type_==CLAP_EVENT_NOTE_ON));
+        Ok((boundary(STEPS),notes))
+    }
+}
+unsafe extern "C" fn note_count(list:*const clap_input_events)->u32{((*list).ctx as *const Vec<clap_event_note>).as_ref().map_or(0,|x|x.len()as u32)}
+unsafe extern "C" fn note_get(list:*const clap_input_events,i:u32)->*const clap_event_header{((*list).ctx as *const Vec<clap_event_note>).as_ref().and_then(|v|v.get(i as usize)).map_or(ptr::null(),|x|&x.header)}
+unsafe fn validate_instrument(p:*const clap_plugin)->Result<(),String>{
+    let ext=(*p).get_extension.ok_or("Missing plugin extension API")?;
+    let audio=(ext(p,b"clap.audio-ports\0".as_ptr().cast())as *const clap_plugin_audio_ports).as_ref().ok_or("Missing audio ports")?;
+    let count=audio.count.ok_or("Missing port count")?;
+    if count(p,true)!=0||count(p,false)!=1{return Err("Instrument must have no audio inputs and one stereo output".into());}
+    let mut info:clap_audio_port_info=std::mem::zeroed();
+    if !audio.get.ok_or("Missing port info")?(p,0,false,&mut info)||info.channel_count!=2{return Err("Instrument output must be stereo".into());}
+    let notes=(ext(p,b"clap.note-ports\0".as_ptr().cast())as *const clap_plugin_note_ports).as_ref().ok_or("Missing note ports")?;
+    if notes.count.ok_or("Missing note count")?(p,true)==0{return Err("No instrument note input".into());}
+    let mut note:clap_note_port_info=std::mem::zeroed();
+    if !notes.get.ok_or("Missing note port info")?(p,0,true,&mut note)||note.supported_dialects&CLAP_NOTE_DIALECT_CLAP==0{return Err("First note port must accept CLAP note events".into());}Ok(())
+}
+/// # Safety
+/// Native code must be explicitly trusted. Run only in a worker process.
+/// Renders a single pattern, with default instrument settings and fixed latency
+/// compensation. Output is exactly one bar; release tails beyond it are truncated.
+pub unsafe fn render_instrument(path:&Path,index:u32,request:&InstrumentRequest)->Result<Vec<[i16;2]>,String>{
+    let (frames,schedule)=request.schedule()?;
+    let entry=Entry::open(path)?;let factory=entry.factory()?;
+    let descriptor=list(factory)?.into_iter().find(|d|d.index==index).ok_or("Plugin index unavailable")?;
+    let mut requests=Requests{restart:AtomicBool::new(false),callback:AtomicBool::new(false)};
+    let host=host_for(&mut requests);let mut instance=instance_for(factory,&host,&descriptor.id)?;
+    let p=instance.raw;let raw=&*p;validate_instrument(p)?;
+    if raw.deactivate.is_none()||raw.stop_processing.is_none(){return Err("Incomplete instrument lifecycle".into());}
+    if !raw.activate.ok_or("Missing activation")?(p,super::RATE as f64,1,BLOCK as u32){return Err("Instrument activation failed".into());}instance.active=true;
+    let delay=latency(p)?;
+    if !raw.start_processing.ok_or("Missing start callback")?(p){return Err("Instrument start failed".into());}instance.started=true;
+    let run=raw.process.ok_or("Missing process callback")?;
+    let mut output=Vec::with_capacity(frames);let mut next=0;let mut events=Vec::<clap_event_note>::with_capacity(schedule.len());
+    let mut buffer=[[0.0f32;BLOCK];2];
+    let out_events=clap_output_events{ctx:ptr::null_mut(),try_push:Some(event_push)};
+    for start in (0..frames+delay).step_by(BLOCK){
+        if requests.restart.load(Ordering::Acquire){return Err("Instrument requested restart".into());}
+        if requests.callback.swap(false,Ordering::AcqRel){if let Some(f)=raw.on_main_thread{f(p);}}
+        let count=(frames+delay-start).min(BLOCK);events.clear();
+        while next<schedule.len()&&schedule[next].0<start+count{let (at,mut event)=schedule[next];event.header.time=(at-start)as u32;events.push(event);next+=1;}
+        let input_events=clap_input_events{ctx:(&mut events as *mut Vec<clap_event_note>).cast(),size:Some(note_count),get:Some(note_get)};
+        for ch in &mut buffer{ch.fill(0.);}
+        let mut pointers=[buffer[0].as_mut_ptr(),buffer[1].as_mut_ptr()];
+        let mut out=clap_audio_buffer{data32:pointers.as_mut_ptr(),data64:ptr::null_mut(),channel_count:2,latency:0,constant_mask:0};
+        let block=clap_process{steady_time:start as i64,frames_count:count as u32,transport:ptr::null(),audio_inputs:ptr::null(),audio_outputs:&mut out,audio_inputs_count:0,audio_outputs_count:1,in_events:&input_events,out_events:&out_events};
+        if run(p,&block)==CLAP_PROCESS_ERROR{return Err("Instrument processing failed".into());}
+        for j in 0..count{if start+j<delay{continue;}let mut frame=[0i16;2];for ch in 0..2{let k=if out.constant_mask&(1u64<<ch)!=0{0}else{j};let v=buffer[ch][k];if !v.is_finite(){return Err("Instrument emitted non-finite output".into());}frame[ch]=(v.clamp(-1.,32767./32768.)*32768.).round()as i16;}output.push(frame);}
+    }
+    if requests.restart.load(Ordering::Acquire)||latency(p)?!=delay{return Err("Instrument requested reconfiguration".into());}
+    drop(instance);Ok(output)
+}
+#[cfg(test)]mod instrument_tests{use super::*;
+#[test]fn swing_schedule_and_velocity(){let mut p=super::super::Pattern::default();p.notes[0][1]=true;p.lengths[0][1]=2;p.velocities[0][1]=64;let r=InstrumentRequest{pattern:p,bpm:120,swing:0.2};let(n,e)=r.schedule().unwrap();assert_eq!(n,88200);assert_eq!(e.len(),2);assert_eq!(e[0].0,6615);assert_eq!(e[1].0,17639);assert!((e[0].1.velocity-64./127.).abs()<1e-10);assert_eq!(e[0].1.key,super::super::LOW_NOTE as i16);}
 }

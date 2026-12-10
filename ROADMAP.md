@@ -107,3 +107,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC23 integrated automation and recording qualification
 - RC22 published after all CI jobs passed. RC23 adds CLAP timeline automation in clip, live and rack render paths, graphical point editing for both formats, manual signed recording correction and exact sample-offset/recording tests. Actual native GUI, third-party plugin and physical hardware validation still required for stable 1.0.0.
+
+### RC23 corrective qualification
+- Both initial desktop jobs failed E0277 at the automation dialog's dynamic FLTK label; core passed. Correct label conversion, add modal Apply/Cancel smoke with synthetic points, exact automated master rack export and invalid-value no-clobber test, and extracted-package runtime verification. Preserve RC23 version until successful publication. Hardware, real plugin compatibility and clean-machine installations are not claimed by CI.

@@ -216,3 +216,7 @@
 ### RC22 CI repair
 - Use COM smart-pointer controller interface for enumeration; add persistent VST3 sample-offset parameter points and exact-offset fixture tests.
 - Validate combined state envelope and bounded automation; reject unsupported CLAP timeline points instead of silently dropping them.
+
+### RC23 CI correction
+- Correct FLTK dynamic label conversion, exercise native automation window Apply/Cancel and point editing in Linux GUI CI, verify automated master rack output and invalid-range preservation.
+- Test both extracted release packages before uploading artifacts.

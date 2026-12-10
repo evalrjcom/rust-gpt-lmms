@@ -541,17 +541,30 @@ fn vst3_editor_worker()->Result<(),String>{
 // No plugin code is opened by this dialog; the worker validates real parameter
 // ranges and IDs before playback/export. Only explicit Apply changes settings.
 fn native_automation_dialog(saved:&rust_gpt_lmms::clap_effect::SavedInsert)->Result<Option<rust_gpt_lmms::clap_effect::Settings>,String>{
-    use rust_gpt_lmms::{RATE,clap_effect::AutomationPoint};
     let suggested=saved.settings.values.first().map(|x|x.0).or_else(||saved.settings.automation.first().map(|p|p.id)).unwrap_or(0);
     let Some(answer)=dialog::input_default("Parameter ID, time window seconds, minimum, maximum (VST3 always 0 to 1). See the plugin editor or documentation for valid CLAP IDs/ranges.",&format!("{suggested}, 30, 0, 1"))else{return Ok(None);};
     let parts:Vec<_>=answer.split(',').map(str::trim).collect();if parts.len()!=4{return Err("Enter ID, seconds, minimum, maximum".into());}
     let id=parts[0].parse::<u32>().map_err(|_|"Invalid parameter ID")?;let seconds=parts[1].parse::<f64>().map_err(|_|"Invalid time range")?;
     let low=parts[2].parse::<f64>().map_err(|_|"Invalid minimum")?;let high=parts[3].parse::<f64>().map_err(|_|"Invalid maximum")?;
     if !seconds.is_finite()||!(0.1..=3600.).contains(&seconds)||!low.is_finite()||!high.is_finite()||low>=high||!(high-low).is_finite()||saved.vst3&&(low!=0.||high!=1.){return Err("Invalid automation viewport".into());}
-    let frames=(seconds*RATE as f64).round()as u64;
+    automation_window(saved,id,seconds,low,high,None)
+}
+fn edit_automation_point(pts:&mut Vec<rust_gpt_lmms::clap_effect::AutomationPoint>,id:u32,frames:u64,frame:u64,value:f64,remove:bool){
+    use rust_gpt_lmms::clap_effect::AutomationPoint;
+    if remove{
+        if let Some((i,p))=pts.iter().enumerate().filter(|(_,p)|p.id==id&&p.frame<=frames).min_by_key(|(_,p)|p.frame.abs_diff(frame)){
+            if p.frame.abs_diff(frame)<=frames/20+1{pts.remove(i);}
+        }
+    }else if let Some(p)=pts.iter_mut().find(|p|p.id==id&&p.frame==frame){p.value=value;}
+    else if pts.len()<4096{pts.push(AutomationPoint{frame,id,value});}
+    pts.sort_by_key(|p|(p.frame,p.id));
+}
+fn automation_window(saved:&rust_gpt_lmms::clap_effect::SavedInsert,id:u32,seconds:f64,low:f64,high:f64,smoke:Option<bool>)->Result<Option<rust_gpt_lmms::clap_effect::Settings>,String>{
+    let frames=(seconds*rust_gpt_lmms::RATE as f64).round()as u64;
     let data=Rc::new(RefCell::new(saved.settings.automation.clone()));
     let (tx,rx)=app::channel::<bool>();let mut window=Window::new(120,120,800,430,"Native parameter automation");
-    let _label=Frame::new(12,8,776,36,&format!("Parameter {id} • 0–{seconds:.2}s • left-click add, right-click nearest point to remove"));
+    let label=format!("Parameter {id} • 0–{seconds:.2}s • left-click add, right-click nearest point to remove");
+    let _label=Frame::new(12,8,776,36,label.as_str());
     let mut plot=Frame::new(55,55,720,310,"");let draw_data=data.clone();
     plot.draw(move|w|{
         let (x,y,ww,hh)=(w.x(),w.y(),w.w(),w.h());
@@ -569,20 +582,43 @@ fn native_automation_dialog(saved:&rust_gpt_lmms::clap_effect::SavedInsert)->Res
         let ny=((app::event_y()-w.y())as f64/(w.h()-1)as f64).clamp(0.,1.);
         let frame=(nx*frames as f64).round()as u64;let value=low+(1.-ny)*(high-low);
         let mut pts=click_data.borrow_mut();
-        if app::event_mouse_button()==app::MouseButton::Right{
-            if let Some((i,p))=pts.iter().enumerate().filter(|(_,p)|p.id==id&&p.frame<=frames).min_by_key(|(_,p)|p.frame.abs_diff(frame)){
-                if p.frame.abs_diff(frame)<=frames/20+1{pts.remove(i);}
-            }
-        }else if let Some(p)=pts.iter_mut().find(|p|p.id==id&&p.frame==frame){p.value=value;}
-        else if pts.len()<4096{pts.push(AutomationPoint{frame,id,value});}
-        pts.sort_by_key(|p|(p.frame,p.id));drop(pts);w.redraw();true
+        edit_automation_point(&mut pts,id,frames,frame,value,app::event_mouse_button()==app::MouseButton::Right);
+        drop(pts);w.redraw();true
     });
     let mut apply=Button::new(455,382,150,32,"Apply");apply.set_callback(move |_|tx.send(true));
     let mut cancel=Button::new(625,382,150,32,"Cancel");cancel.set_callback(move |_|tx.send(false));
     window.end();window.make_modal(true);window.set_callback(move |_|tx.send(false));window.show();
+    // The isolated GUI smoke command exercises the real modal window, point
+    // edit logic, repaint and Apply/Cancel callbacks without a native library.
+    if let Some(accept)=smoke{
+        let data=data.clone();let mut redraw=plot.clone();
+        app::add_timeout3(0.1,move |_|{
+            {let mut points=data.borrow_mut();
+                edit_automation_point(&mut points,id,frames,frames/2,0.75,false);
+                edit_automation_point(&mut points,id,frames,frames/2,0.25,false);
+                edit_automation_point(&mut points,id,frames,frames/4,0.5,false);
+                edit_automation_point(&mut points,id,frames,frames/4,0.,true);
+            }
+            redraw.redraw();
+            if accept{apply.do_callback();}else{cancel.do_callback();}
+        });
+    }
     let accepted=loop{app::check();if let Some(v)=rx.recv(){break v;}if !window.shown(){break false;}std::thread::sleep(Duration::from_millis(8));};window.hide();
     if !accepted{return Ok(None);}let mut s=saved.settings.clone();s.automation=data.borrow().clone();
     if saved.vst3{rust_gpt_lmms::vst3_effect::validate_settings(&s,saved.instrument)?;}else{s.validate_clap()?;}Ok(Some(s))
+}
+#[inline(never)]
+fn automation_gui_smoke()->Result<(),String>{
+    use rust_gpt_lmms::clap_effect::{SavedInsert,Settings,AutomationPoint};
+    let _app=app::App::default().with_scheme(app::Scheme::Gtk);
+    let saved=SavedInsert{track:Some(0),instrument:false,vst3:true,name:"Automation smoke fixture".into(),
+        settings:Settings{plugin_id:"00112233445566778899aabbccddeeff".into(),values:vec![(17,0.5)],wet:1.,native_state:None,
+        automation:vec![AutomationPoint{frame:0,id:99,value:0.5}]},bypass:false};
+    let result=automation_window(&saved,17,2.,0.,1.,Some(true))?.ok_or("Smoke Apply cancelled")?;
+    let expected=vec![AutomationPoint{frame:0,id:99,value:0.5},AutomationPoint{frame:rust_gpt_lmms::RATE as u64,id:17,value:0.25}];
+    if result.automation!=expected{return Err("Automation Apply point mismatch".into());}
+    if automation_window(&saved,17,2.,0.,1.,Some(false))?.is_some(){return Err("Automation Cancel applied changes".into());}
+    if saved.settings.automation.len()!=1{return Err("Original settings mutated".into());}Ok(())
 }
 fn edit_native_config(c:&live_insert::Config)->Result<Option<rust_gpt_lmms::clap_effect::Settings>,String>{
     use std::ffi::OsStr;use rust_gpt_lmms::clap_effect;
@@ -596,6 +632,7 @@ fn edit_native_config(c:&live_insert::Config)->Result<Option<rust_gpt_lmms::clap
 }
 fn main() {
     let command=std::env::args_os().nth(1);
+    if command.as_deref().is_some_and(|v|v=="--automation-gui-smoke"){if let Err(e)=automation_gui_smoke(){eprintln!("{e}");std::process::exit(1);}return;}
     if command.as_deref().is_some_and(|v|v=="--vst3-editor"){if let Err(e)=vst3_editor_worker(){eprintln!("VST3 editor: {e}");std::process::exit(1);}return;}
     if command.as_deref().is_some_and(|v|v=="--clap-editor"||v=="--clap-editor-fixture"){
         if let Err(e)=plugin_editor_worker(command.as_deref().is_some_and(|v|v=="--clap-editor-fixture")){eprintln!("Editor: {e}");std::process::exit(1);}return;

@@ -80,6 +80,9 @@ jobs:
       - name: Linux GUI smoke test (all nine editors)
         if: runner.os == 'Linux'
         run: timeout 30s xvfb-run -a target/release/rust-gpt-lmms --smoke-test
+      - name: Linux graphical automation Apply/Cancel smoke test
+        if: runner.os == 'Linux'
+        run: timeout 30s xvfb-run -a target/release/rust-gpt-lmms --automation-gui-smoke
       - name: Linux virtual audio output test
         if: runner.os == 'Linux'
         run: |
@@ -96,6 +99,28 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           tar -czf rust-gpt-lmms-linux-x64.tar.gz -C target/release rust-gpt-lmms -C ../.. README.md CHANGELOG.md HARDWARE-ACCEPTANCE.md
+      - name: Validate extracted Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "rgm-package-check"
+          Expand-Archive -Path rust-gpt-lmms-windows-x64.zip -DestinationPath $dest -Force
+          foreach ($name in @("rust-gpt-lmms.exe","README.md","CHANGELOG.md","HARDWARE-ACCEPTANCE.md")) {
+            if (-not (Test-Path (Join-Path $dest $name) -PathType Leaf)) { throw "Missing packaged file $name" }
+          }
+          $p = Start-Process -FilePath (Join-Path $dest "rust-gpt-lmms.exe") -WorkingDirectory $dest -ArgumentList '--render-stress-test' -PassThru -Wait -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "Packaged binary failed: $($p.ExitCode)" }
+      - name: Validate extracted Linux package
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          dest=$(mktemp -d)
+          tar -xzf rust-gpt-lmms-linux-x64.tar.gz -C "$dest"
+          cd "$dest"
+          test -x rust-gpt-lmms
+          test -s README.md && test -s CHANGELOG.md && test -s HARDWARE-ACCEPTANCE.md
+          timeout 60s ./rust-gpt-lmms --render-stress-test
+          timeout 30s xvfb-run -a ./rust-gpt-lmms --automation-gui-smoke
       - name: Windows executable
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4

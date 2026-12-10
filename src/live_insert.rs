@@ -132,19 +132,27 @@ impl Drop for Insert{fn drop(&mut self){self.stop.store(true,Ordering::Release);
 
 /// The entire post-fader mix frame is delayed, including routing and automation
 /// metadata. Replace just the selected channel with the worker's aligned output.
-pub struct ChannelInsert{pub insert:Insert,track:usize,frames:Vec<rust_gpt_lmms::MixFrame>,pos:usize}
-impl ChannelInsert{
-    pub fn start(config:&Config)->Result<Self,String>{
-        let track=config.track.ok_or("No channel selected")?;
-        if track>=rust_gpt_lmms::TRACKS{return Err("Invalid insert track".into());}
-        let insert=Insert::start(config)?;let n=insert.tail_frames();
-        Ok(Self{insert,track,frames:vec![rust_gpt_lmms::MixFrame::silence();n],pos:0})
+pub struct ChannelInsert{track:usize,insert:Insert,extra:Vec<[f32;2]>,pos:usize}
+pub struct ChannelRack{inserts:Vec<ChannelInsert>,frames:Vec<rust_gpt_lmms::MixFrame>,pos:usize}
+impl ChannelRack{
+    pub fn start(configs:&[Config])->Result<Option<Self>,String>{
+        let mut inserts=Vec::new();
+        for c in configs.iter().filter(|c|c.track.is_some()){
+            let track=c.track.unwrap();if track>=rust_gpt_lmms::TRACKS||inserts.iter().any(|x:&ChannelInsert|x.track==track){return Err("Invalid channel insert target".into());}
+            inserts.push(ChannelInsert{track,insert:Insert::start(c)?,extra:Vec::new(),pos:0});
+        }
+        if inserts.is_empty(){return Ok(None);}
+        let max=inserts.iter().map(|i|i.insert.tail_frames()).max().unwrap();
+        for i in &mut inserts{i.extra=vec![[0.;2];max-i.insert.tail_frames()];}
+        Ok(Some(Self{inserts,frames:vec![rust_gpt_lmms::MixFrame::silence();max],pos:0}))
     }
     pub fn tail_frames(&self)->usize{self.frames.len()}
     pub fn frame(&mut self,frame:rust_gpt_lmms::MixFrame)->rust_gpt_lmms::MixFrame{
-        let wet=self.insert.frame(frame.channels[self.track]);
         let mut delayed=std::mem::replace(&mut self.frames[self.pos],frame);
         self.pos=(self.pos+1)%self.frames.len();
-        delayed.channels[self.track]=wet;delayed
+        for i in &mut self.inserts{let mut wet=i.insert.frame(frame.channels[i.track]);
+            if !i.extra.is_empty(){wet=std::mem::replace(&mut i.extra[i.pos],wet);i.pos=(i.pos+1)%i.extra.len();}
+            delayed.channels[i.track]=wet;
+        }delayed
     }
 }

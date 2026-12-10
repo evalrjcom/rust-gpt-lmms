@@ -71,3 +71,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC12 channel insert milestone
 - Corrected RC11 preset dialog compile failure. Added one selectable master or post-fader channel native effect with full channel frame delay alignment and latency-compensated stereo export. Multiple simultaneous inserts, native instruments in real time, VST3, native GUI and physical hardware validation remain open.
+
+## RC13 bounded native rack
+- Dedicated 16 MiB stack for headless plugin workers corrects Windows export stack overflow. Up to four simultaneous session-only inserts, per-target bypass, maximum channel latency alignment, serial offline float passes and atomic rack export. Native fixture tests multiple channels plus master and duplicate rejection. VST3, native instrument real-time input, hardware calibration and plugin-inclusive stems remain open.

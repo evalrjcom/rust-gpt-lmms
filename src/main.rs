@@ -23,13 +23,13 @@ enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f3
 struct State {
     p: Project, selected: usize, playhead: Arc<AtomicUsize>,
     undo: Vec<Project>, redo: Vec<Project>,
-    live_clap:Option<live_insert::Config>,
+    live_clap:Vec<live_insert::Config>,
     view: usize, note_length: u8, velocity: u8, midi_record: bool, key:usize, recording:bool, monitor_enabled:bool, record_gate:Arc<AtomicUsize>, record_seconds:f32, page:usize, audio_slot:usize, sf_page:usize, track_page:usize,pitch_page:usize, drag_ghost:Option<(usize,usize,usize)>, meters: Arc<[AtomicUsize; TRACKS]>, active: Arc<[AtomicUsize; TRACKS]>,
 }
 type SharedProject = Arc<Mutex<(u64, ProjectSnapshot)>>;
 struct LiveSource {
     engine: LiveSequencer, shared: SharedProject, revision: u64,
-    insert:Option<live_insert::Insert>, channel_insert:Option<live_insert::ChannelInsert>, drain:Option<usize>,
+    insert:Option<live_insert::Insert>, channel_insert:Option<live_insert::ChannelRack>, drain:Option<usize>, master_drain:Option<usize>,
     phase: usize, right: f32, frames: usize, position: Arc<AtomicUsize>,
     record_gate:Arc<AtomicUsize>, song:bool, last_step:Option<usize>,
     meters: Arc<[AtomicUsize; TRACKS]>, active: Arc<[AtomicUsize; TRACKS]>,
@@ -54,7 +54,7 @@ impl Iterator for LiveSource {
         let [left,right]=match frame{
             Some(x)=>x,
             None=>{
-                let remaining=self.drain.get_or_insert_with(||self.insert.as_ref().map_or(0,|i|i.tail_frames()));
+                let remaining=self.master_drain.get_or_insert_with(||self.insert.as_ref().map_or(0,|i|i.tail_frames()));
                 if *remaining==0{if self.song{let _=self.record_gate.compare_exchange(devices::WAIT,devices::CANCEL,Ordering::AcqRel,Ordering::Relaxed);}
                     self.position.store(0,Ordering::Relaxed);for v in self.meters.iter().chain(self.active.iter()){v.store(0,Ordering::Relaxed);}return None;}
                 *remaining-=1;[0.;2]
@@ -94,16 +94,16 @@ impl Audio {
         let samples=if let Some(sf)=&t.sf{sf.audition(pitch,velocity)?}else{rust_gpt_lmms::audition(t.voice,pitch,velocity,t.synth)};
         s.append(SamplesBuffer::new(2,RATE,samples));self.notes.insert(pitch,s);Ok(())
     }
-    fn play(&mut self, shared: SharedProject, mode: Mode, looping: bool, meters: Arc<[AtomicUsize; TRACKS]>, active: Arc<[AtomicUsize; TRACKS]>, record_gate:Arc<AtomicUsize>, insert:Option<&live_insert::Config>) -> Result<Arc<AtomicUsize>,String> {
+    fn play(&mut self, shared: SharedProject, mode: Mode, looping: bool, meters: Arc<[AtomicUsize; TRACKS]>, active: Arc<[AtomicUsize; TRACKS]>, record_gate:Arc<AtomicUsize>, configs:&[live_insert::Config]) -> Result<Arc<AtomicUsize>,String> {
         let (revision, project) = shared.lock().map_err(|_| "Project lock poisoned".to_string())?.clone();
         let engine = LiveSequencer::from_snapshot(project, mode, looping)?;
         self.stop();
-        let channel_insert=insert.filter(|c|c.track.is_some()).map(live_insert::ChannelInsert::start).transpose()?;
-        let insert=insert.filter(|c|c.track.is_none()).map(live_insert::Insert::start).transpose()?;
+        let channel_insert=live_insert::ChannelRack::start(configs)?;
+        let insert=configs.iter().find(|c|c.track.is_none()).map(live_insert::Insert::start).transpose()?;
         let sink = Sink::try_new(&self.handle).map_err(|e| e.to_string())?;
         let position = Arc::new(AtomicUsize::new(0));
         self.song=matches!(mode,Mode::Song);
-        sink.append(LiveSource { engine, shared, revision, insert,channel_insert,drain:None, phase: 0, right: 0.0, frames: 0, position: position.clone(), meters, active, record_gate,song:self.song,last_step:None });
+        sink.append(LiveSource { engine, shared, revision, insert,channel_insert,drain:None,master_drain:None, phase: 0, right: 0.0, frames: 0, position: position.clone(), meters, active, record_gate,song:self.song,last_step:None });
         self.sink = Some(sink); Ok(position)
     }
 }
@@ -149,6 +149,14 @@ fn plugin_worker()->Option<Result<(),String>>{
         Some("--clap-stream")=>Some((||{if !(4..=5).contains(&args.len()){return Err("Invalid stream arguments".into());}let path=std::path::Path::new(&args[2]);let index=args[3].to_str().and_then(|s|s.parse::<u32>().ok()).ok_or("Invalid plugin index")?;
             let settings=if let Some(p)=args.get(4){Some(clap_effect::read_json::<clap_effect::Settings>(std::path::Path::new(p))?)}else{None};
             unsafe{clap_effect::stream_effect_settings(path,index,settings.as_ref(),&mut std::io::stdin().lock(),&mut std::io::stdout().lock())}})()),
+        Some("--clap-rack-export")=>Some((||{
+            if args.len()!=6{return Err("Invalid rack export arguments".into());}
+            let project=Project::load(std::path::Path::new(&args[2]))?;
+            let mode=match args[3].to_str(){Some("song")=>Mode::Song,Some("pattern")=>Mode::Pattern,Some("session")=>Mode::Session,_=>return Err("Invalid export mode".into())};
+            // Four bounded native states may exceed the generic 2 MiB reader.
+            let rack:Vec<clap_effect::RackSpec>=clap_effect::read_rack(std::path::Path::new(&args[4]))?;
+            unsafe{clap_effect::export_rack(&project,mode,&rack,std::path::Path::new(&args[5]))}
+        })()),
         Some("--clap-channel-export")=>Some((||{
             if !(8..=9).contains(&args.len()){return Err("Invalid channel export arguments".into());}
             let path=std::path::Path::new(&args[2]);let index=args[3].to_str().and_then(|s|s.parse::<u32>().ok()).ok_or("Invalid plugin index")?;
@@ -207,19 +215,23 @@ fn select_live_clap(selected:usize)->Result<Option<live_insert::Config>,String>{
 }
 // Keep project state and generated audio temporary; install only a successful
 // worker result atomically into the user-selected destination.
-fn export_live_master(path:&std::path::Path,p:&Project,mode:Mode,c:&live_insert::Config)->Result<(),String>{
+fn export_live_master(path:&std::path::Path,p:&Project,mode:Mode,configs:&[live_insert::Config])->Result<(),String>{
     use std::ffi::OsStr;use rust_gpt_lmms::clap_effect;
-    let tmp=tempfile::tempdir().map_err(|e|e.to_string())?;let project=tmp.path().join("project.rgm");let output=tmp.path().join("master.wav");let settings=tmp.path().join("settings.json");
-    p.save(&project)?;let index=c.index.to_string();let mode=match mode{Mode::Song=>"song",Mode::Pattern=>"pattern",Mode::Session=>"session"};
-    let track_text=c.track.map(|t|t.to_string());
-    let mut args=vec![OsStr::new(if c.track.is_some(){"--clap-channel-export"}else{"--clap-master-export"}),c.path.as_os_str(),OsStr::new(&index),project.as_os_str(),OsStr::new(mode)];
-    if let Some(t)=&track_text{args.push(OsStr::new(t));}args.push(output.as_os_str());
-    if let Some(s)=&c.settings{clap_effect::save_settings(&settings,s)?;args.push(settings.as_os_str());}
-    run_worker_timeout(&args,180)?;
+    let rack:Vec<_>=configs.iter().filter(|c|!c.bypass.load(Ordering::Acquire)).map(|c|clap_effect::RackSpec{path:c.path.clone(),index:c.index,track:c.track,settings:c.settings.clone()}).collect();
+    if rack.is_empty(){return export_wav(path,p,mode);}
+    clap_effect::validate_rack(&rack)?;
+    let tmp=tempfile::tempdir().map_err(|e|e.to_string())?;let project=tmp.path().join("project.rgm");let output=tmp.path().join("master.wav");let settings=tmp.path().join("rack.json");
+    p.save(&project)?;std::fs::write(&settings,serde_json::to_vec(&rack).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+    let mode=match mode{Mode::Song=>"song",Mode::Pattern=>"pattern",Mode::Session=>"session"};
+    run_worker_timeout(&[OsStr::new("--clap-rack-export"),project.as_os_str(),OsStr::new(mode),settings.as_os_str(),output.as_os_str()],300)?;
     let dir=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||std::path::Path::new("."));
     let mut file=tempfile::NamedTempFile::new_in(dir).map_err(|e|e.to_string())?;
     std::io::copy(&mut std::fs::File::open(&output).map_err(|e|e.to_string())?,file.as_file_mut()).map_err(|e|e.to_string())?;
     file.as_file().sync_all().map_err(|e|e.to_string())?;file.persist(path).map_err(|e|e.to_string())?;Ok(())
+}
+fn choose_insert(configs:&[live_insert::Config],selected:usize)->Option<usize>{
+    let target=match dialog::choice2_default(&format!("Choose insert target: master or track {}?",selected+1),"Cancel","Master","Selected track"){Some(1)=>None,Some(2)=>Some(selected),_=>return None};
+    configs.iter().position(|c|c.track==target)
 }
 fn render_clap_pattern(pattern:rust_gpt_lmms::Pattern,bpm:u16,swing:f32,bar:u8)->Result<Option<AudioClip>,String>{
     use std::ffi::OsStr;
@@ -307,7 +319,7 @@ fn audio_smoke()->Result<(),String>{
     let meters=Arc::new(std::array::from_fn(|_|AtomicUsize::new(0)));
     let active=Arc::new(std::array::from_fn(|_|AtomicUsize::new(0)));
     let gate=Arc::new(AtomicUsize::new(devices::WAIT));
-    let pos=audio.play(shared,Mode::Song,true,meters.clone(),active,gate.clone(),None)?;
+    let pos=audio.play(shared,Mode::Song,true,meters.clone(),active,gate.clone(),&[])?;
     let deadline=std::time::Instant::now()+Duration::from_secs(8);
     let mut seen_signal=false;
     while std::time::Instant::now()<deadline{
@@ -366,12 +378,12 @@ fn desktop_main(){
         }
     }
     let initial_snapshot=ProjectSnapshot::new(initial.clone()).expect("valid initial project");
-    let state = Rc::new(RefCell::new(State { p: initial, selected: 0, playhead: Arc::new(AtomicUsize::new(0)), undo: Vec::new(), redo: Vec::new(), live_clap:None,view: 0, note_length: 1, velocity: 100, midi_record:false,key:0,recording:false,monitor_enabled:false,record_gate:Arc::new(AtomicUsize::new(0)),record_seconds:0.,page:0,audio_slot:0,sf_page:0,track_page:0,pitch_page:1,drag_ghost:None, meters: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))), active: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))) }));
+    let state = Rc::new(RefCell::new(State { p: initial, selected: 0, playhead: Arc::new(AtomicUsize::new(0)), undo: Vec::new(), redo: Vec::new(), live_clap:Vec::new(),view: 0, note_length: 1, velocity: 100, midi_record:false,key:0,recording:false,monitor_enabled:false,record_gate:Arc::new(AtomicUsize::new(0)),record_seconds:0.,page:0,audio_slot:0,sf_page:0,track_page:0,pitch_page:1,drag_ghost:None, meters: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))), active: Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))) }));
     let shared = Arc::new(Mutex::new((0_u64, initial_snapshot)));
     let mut audio = if smoke{None}else{Audio::new().ok()};
     let mut capture:Option<(usize,usize,bool,devices::Capture,Option<Sink>)>=None;
     let mut midi_input:Option<midir::MidiInputConnection<()>>=None;
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC12");
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC13");
     win.set_color(c(BG));
     let mut viewport=fltk::group::Scroll::new(0,0,1120,768,"");
     viewport.set_type(fltk::group::ScrollType::Both);
@@ -446,8 +458,9 @@ fn desktop_main(){
             for (i,(label,v)) in [("Bus A gain",p.mixer.bus_gain[0]),("Bus B gain",p.mixer.bus_gain[1]),("Bus A comp",p.mixer.bus_compression[0]),("Bus B comp",p.mixer.bus_compression[1]),("Master comp",p.mixer.master_compression),("Reverb return",p.mixer.reverb_return)].into_iter().enumerate(){let yy=y+85+i as i32*55;text(label,x+555,yy,135,28,TEXT);rect(x+695,yy+9,370,12,LINE);rect(x+695,yy+9,(370.*v)as i32,12,GREEN);}
             text("LIVE CLAP INSERT  •  Master or selected channel  •  Stereo WAV includes insert",x+10,y+430,1070,26,TEXT);
             for (i,label) in ["Select CLAP effect","Bypass / enable","Remove"].into_iter().enumerate(){let xx=x+10+i as i32*190;rect(xx,y+463,180,35,LINE);text(label,xx+10,y+463,170,35,TEXT);}
-            let label=if let Some(c)=&model.live_clap{format!("{} • {} • {:.0}% wet • {}",c.track.map_or_else(||"Master".into(),|t|format!("Track {}",t+1)),c.name,c.settings.as_ref().map_or(100.,|s|s.wet*100.),if c.failed.load(Ordering::Acquire){"Dry fallback: restart playback to retry"}else if c.bypass.load(Ordering::Relaxed){"Bypassed"}else{"Enabled on next Play"})}else{"No live insert selected".into()};
-            text(&label,x+10,y+510,1070,30,TEXT);
+            text(&format!("Native inserts: {}/4 • one per target",model.live_clap.len()),x+590,y+463,470,35,TEXT);
+            for (n,c) in model.live_clap.iter().enumerate(){let label=format!("{} • {} • {:.0}% wet • {}",c.track.map_or_else(||"Master".into(),|t|format!("Track {}",t+1)),c.name,c.settings.as_ref().map_or(100.,|s|s.wet*100.),if c.failed.load(Ordering::Acquire){"Dry fallback"}else if c.bypass.load(Ordering::Relaxed){"Bypassed"}else{"Enabled"});
+                text(&label,x+10+(n%2)as i32*540,y+505+(n/2)as i32*24,530,24,TEXT);}
             return;
         }
         if model.view==6 {
@@ -755,13 +768,13 @@ fn desktop_main(){
                 Msg::New | Msg::Demo => {
                     if let Some(a)=audio.as_mut() {a.stop();}
                     capture.take();st.recording=false;
-                    st.live_clap=None;
+                    st.live_clap.clear();
                     st.p=if matches!(m,Msg::Demo) {Project::demo()} else {Project::default()};
                     st.selected=0;st.track_page=0;st.page=0; st.playhead.store(0,Ordering::Relaxed); st.undo.clear(); st.redo.clear(); unsaved=false;remove_recovery(recovery.as_deref());saved_revision=None;status.set_label("Project ready");
                 }
                 Msg::Open => if let Some(path)=file(false,"*.rgm") {
                     match Project::load(&path) {
-                        Ok(p)=>{ if let Some(a)=audio.as_mut(){a.stop();} capture.take();st.recording=false;st.live_clap=None; st.p=p; st.selected=0;st.track_page=0;st.page=0; st.playhead.store(0,Ordering::Relaxed); st.undo.clear(); st.redo.clear(); unsaved=false;remove_recovery(recovery.as_deref());saved_revision=None;status.set_label("Project loaded"); }
+                        Ok(p)=>{ if let Some(a)=audio.as_mut(){a.stop();} capture.take();st.recording=false;st.live_clap.clear(); st.p=p; st.selected=0;st.track_page=0;st.page=0; st.playhead.store(0,Ordering::Relaxed); st.undo.clear(); st.redo.clear(); unsaved=false;remove_recovery(recovery.as_deref());saved_revision=None;status.set_label("Project loaded"); }
                         Err(e)=>status.set_label(&format!("Open failed: {e}")),
                     }
                 },
@@ -769,9 +782,7 @@ fn desktop_main(){
                 Msg::Quit|Msg::Autosave|Msg::Smoke(_)|Msg::CapturePoll=>unreachable!(),
                 Msg::Export => if let Some(path)=file(true,"*.wav") {
                     let path=with_ext(path,"wav");
-                    let result=if let Some(c)=st.live_clap.as_ref().filter(|c|!c.bypass.load(Ordering::Acquire)){
-                        export_live_master(&path,&st.p,current_mode,c)
-                    }else{export_wav(&path,&st.p,current_mode)};
+                    let result=export_live_master(&path,&st.p,current_mode,&st.live_clap);
                     status.set_label(&match result{Ok(())=>"Stereo WAV exported".into(),Err(e)=>format!("Export failed: {e}")});
                 },
                 Msg::ImportMidi=>if let Some(path)=file(false,"*.mid"){match rust_gpt_lmms::midi::import_pattern(&path){Ok((p,r))=>{if r.notes>0{st.p.tracks[t].set_pattern(slot,p);if st.p.tracks[t].voice.drum(){st.p.tracks[t].voice=Voice::Sine;}dirty=true;status.set_label(&format!("Imported {} notes; {} outside grid",r.notes,r.ignored));}else{status.set_label("No melodic notes in first bar and pitch range");}},Err(e)=>status.set_label(&format!("MIDI import failed: {e}"))}},
@@ -799,7 +810,7 @@ fn desktop_main(){
                     else if dialog::choice2_default("Use headphones, not speakers. Live microphone monitoring can cause feedback.","Cancel","Enable headphones","")==Some(1){st.monitor_enabled=true;}
                 }
                 Msg::Capture|Msg::CaptureFinish=>{
-                    if st.live_clap.is_some()&&capture.is_none(){status.set_label("Remove live preview insert before recording; latency is not calibrated");continue;}
+                    if !st.live_clap.is_empty()&&capture.is_none(){status.set_label("Remove live preview insert before recording; latency is not calibrated");continue;}
                     if let Some((track,clip_slot,_,c,monitor))=capture.take(){
                         drop(monitor);st.recording=false;let result=c.finish();st.record_gate.store(0,Ordering::Release);
                         match result{Ok(clip)=>{let bar=clip.start_bar as usize;st.p.tracks[track].set_clip(clip_slot,Some(clip));st.selected=track;st.track_page=track/PAGE_TRACKS;st.page=bar/PAGE_BARS;st.audio_slot=clip_slot;dirty=true;status.set_label(&format!("Recorded take at bar {}",bar+1));},Err(e)=>status.set_label(&format!("Recording: {e}"))}
@@ -841,9 +852,11 @@ fn desktop_main(){
                 Msg::ImportAudio=>if let Some(path)=file(false,"*.wav"){match AudioClip::import(&path,(st.page*PAGE_BARS)as u8){Ok(a)=>{st.p.tracks[t].set_clip(aslot,Some(a));dirty=true;},Err(e)=>status.set_label(&format!("Import failed: {e}"))}},
                 Msg::RemoveAudio=>{dirty=st.p.tracks[t].clip(aslot).is_some();st.p.tracks[t].set_clip(aslot,None);}
                 Msg::AudioSlot(i)=>st.audio_slot=i.min(AUDIO_SLOTS-1),
-                Msg::LiveClapSelect=>{if st.recording{status.set_label("Finish recording first");}else{match select_live_clap(st.selected){Ok(Some(c))=>{if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);st.live_clap=Some(c);status.set_label("Live CLAP selected; press Play to start worker");},Ok(None)=>{},Err(e)=>status.set_label(&e)}}}
-                Msg::LiveClapBypass=>if let Some(c)=&st.live_clap{let v=!c.bypass.load(Ordering::Relaxed);c.bypass.store(v,Ordering::Release);status.set_label(if v{"CLAP insert bypassed"}else{"CLAP insert enabled"});},
-                Msg::LiveClapRemove=>{if st.recording{status.set_label("Finish recording first");}else if st.live_clap.take().is_some(){if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);status.set_label("CLAP insert removed");}}
+                Msg::LiveClapSelect=>{if st.recording{status.set_label("Finish recording first");}else{match select_live_clap(st.selected){Ok(Some(c))=>{if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);if let Some(pos)=st.live_clap.iter().position(|x|x.track==c.track){st.live_clap[pos]=c;status.set_label("Insert replaced; press Play");}
+                        else if st.live_clap.len()<rust_gpt_lmms::clap_effect::MAX_INSERTS{st.live_clap.push(c);status.set_label("Insert added; press Play");}
+                        else{status.set_label("Four inserts maximum; remove one first");}},Ok(None)=>{},Err(e)=>status.set_label(&e)}}}
+                Msg::LiveClapBypass=>if let Some(i)=choose_insert(&st.live_clap,st.selected){let c=&st.live_clap[i];let v=!c.bypass.load(Ordering::Relaxed);c.bypass.store(v,Ordering::Release);status.set_label(if v{"CLAP insert bypassed"}else{"CLAP insert enabled"});},
+                Msg::LiveClapRemove=>{if st.recording{status.set_label("Finish recording first");}else if let Some(i)=choose_insert(&st.live_clap,st.selected){st.live_clap.remove(i);if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);status.set_label("CLAP insert removed");}}
                 Msg::ClapInstrument=>{
                     if st.recording{status.set_label("Finish recording first");}
                     else if st.p.tracks[t].clip(aslot).is_some()&&dialog::choice2_default("Replace selected audio clip with rendered instrument?","Cancel","Render","")!=Some(1){}
@@ -870,8 +883,8 @@ fn desktop_main(){
                         // A previous worker may still be reaping after Stop.
                         // Use a new failure flag per playback so old workers cannot
                         // change the current insert's status.
-                        if let Some(c)=st.live_clap.as_mut(){c.failed=Arc::new(std::sync::atomic::AtomicBool::new(false));}
-                        match a.play(shared.clone(),current_mode,looping.value(),st.meters.clone(),st.active.clone(),st.record_gate.clone(),st.live_clap.as_ref()) {
+                        for c in &mut st.live_clap{c.failed=Arc::new(std::sync::atomic::AtomicBool::new(false));}
+                        match a.play(shared.clone(),current_mode,looping.value(),st.meters.clone(),st.active.clone(),st.record_gate.clone(),&st.live_clap) {
                             Ok(position)=>{st.playhead=position;status.set_label(&format!("Playing {current_mode:?} • Live editing enabled"));}
                             Err(e)=>status.set_label(&format!("Playback failed: {e}")),
                         }
@@ -921,7 +934,7 @@ fn desktop_main(){
             }
             refresh(&st,&mut selected,&mut voice,&mut gain,&mut pan,&mut mute,&mut solo,&mut bpm,&mut master);
             pattern.set_value(st.p.preview as i32);page.set_value(st.page as i32);track_page.set_value(st.track_page as i32);pitch_page.set_value(st.pitch_page as i32);swing.set_value(st.p.swing as f64);metro.set_value(st.p.metronome);
-            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC12 *"}else{"Rust GPT LMMS — 1.0 RC12"});
+            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC13 *"}else{"Rust GPT LMMS — 1.0 RC13"});
             drop(st); editor.redraw();
         }
     }

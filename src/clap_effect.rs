@@ -486,3 +486,85 @@ pub unsafe fn export_channel(path:&Path,index:u32,project:&super::Project,mode:s
     }
     tmp.as_file().sync_all().map_err(|e|e.to_string())?;tmp.persist(output).map_err(|e|e.to_string())?;Ok(())
 }
+
+/// Explicitly selected session rack; only passed to a trusted export worker,
+/// never deserialized from an ordinary project file.
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct RackSpec{pub path:std::path::PathBuf,pub index:u32,pub track:Option<usize>,pub settings:Option<Settings>}
+pub const MAX_INSERTS:usize=4;
+pub fn validate_rack(rack:&[RackSpec])->Result<(),String>{
+    if rack.len()>MAX_INSERTS{return Err("Maximum four native inserts".into());}
+    let mut seen=std::collections::HashSet::new();
+    for x in rack{if x.track.is_some_and(|i|i>=super::TRACKS)||!seen.insert(x.track){return Err("Invalid or duplicate insert target".into());}if let Some(s)=&x.settings{s.validate()?;}}
+    Ok(())
+}
+// Aligned float stream used for each offline pass. Memory scales with latency,
+// not song duration. Each pass must produce exactly as many frames as its source.
+unsafe fn aligned_stream(spec:&RackSpec,mut source:impl FnMut()->Result<Option<[f32;2]>,String>,mut sink:impl FnMut([f32;2])->Result<(),String>)->Result<(),String>{
+    let wet=spec.settings.as_ref().map_or(1.,|s|s.wet)as f32;
+    let mut dry=std::collections::VecDeque::with_capacity(MAX_LATENCY+BLOCK*2);
+    let(mut ended,mut actual,mut submitted,mut processed,mut written)=(false,0usize,0usize,0usize,0usize);
+    effect_blocks(&spec.path,spec.index,spec.settings.as_ref(),|delay,previous|{
+        if let Some(block)=previous{for &frame in block{
+            if processed>=delay&&processed-delay<actual{
+                let src:[f32;2]=dry.pop_front().ok_or("Rack dry alignment underflow")?;
+                let mixed=std::array::from_fn(|ch|frame[ch]*wet+src[ch]*(1.-wet));
+                if mixed.iter().any(|v|!v.is_finite()){return Err("Non-finite rack output".into());}
+                sink(mixed)?;written+=1;
+            }processed+=1;
+        }}
+        if ended&&submitted>=actual+delay{return Ok(None);}
+        let mut block=[[0.;2];BLOCK];let mut real=0;
+        if !ended{for frame in &mut block{match source()?{
+            Some(x)=>{if x.iter().any(|v|!v.is_finite()){return Err("Non-finite rack source".into());}*frame=x;dry.push_back(x);actual+=1;real+=1;},
+            None=>{ended=true;break;}
+        }}}
+        if ended&&real==0&&submitted>=actual+delay{return Ok(None);}
+        submitted+=BLOCK;Ok(Some(block))
+    })?;
+    if written!=actual||!dry.is_empty(){return Err("Rack output duration mismatch".into());}Ok(())
+}
+/// # Safety
+/// Native libraries must be explicitly trusted. Execute in a separate worker.
+/// Render each channel insert to a temporary float stream, replay the
+/// deterministic sequencer to combine them through the normal bus/master
+/// routing, then process the master. No full-song PCM allocations.
+pub unsafe fn export_rack(project:&super::Project,mode:super::Mode,rack:&[RackSpec],output:&Path)->Result<(),String>{
+    use std::io::{Read,Write,Seek,SeekFrom};
+    validate_rack(rack)?;project.validate()?;
+    let mut p=project.clone();p.metronome=false;
+    let mut channels=Vec::new();
+    for spec in rack.iter().filter(|x|x.track.is_some()){
+        let track=spec.track.unwrap();let mut engine=super::LiveSequencer::new(p.clone(),mode,false)?;
+        let mut file=tempfile::tempfile().map_err(|e|e.to_string())?;
+        {let mut writer=std::io::BufWriter::new(&mut file);
+            aligned_stream(spec,||Ok(engine.next_mix_frame().map(|x|x.channels[track])),|x|{
+                for v in x{writer.write_all(&v.to_le_bytes()).map_err(|e|e.to_string())?;}Ok(())
+            })?;writer.flush().map_err(|e|e.to_string())?;}
+        file.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;
+        channels.push((track,std::io::BufReader::new(file)));
+    }
+    let mut engine=super::LiveSequencer::new(p,mode,false)?;
+    let mut source=||->Result<Option<[f32;2]>,String>{
+        let Some(mut frame)=engine.next_mix_frame()else{
+            for (_,reader)in &mut channels{let mut b=[0];if reader.read(&mut b).map_err(|e|e.to_string())?!=0{return Err("Extra channel frames".into());}}return Ok(None);
+        };
+        for (track,reader)in &mut channels{let mut b=[0;8];reader.read_exact(&mut b).map_err(|e|e.to_string())?;
+            frame.channels[*track]=[f32::from_le_bytes(b[..4].try_into().unwrap()),f32::from_le_bytes(b[4..].try_into().unwrap())];}
+        Ok(Some(engine.finish_mix(frame)))
+    };
+    let dir=output.parent().filter(|x|!x.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
+    let mut tmp=tempfile::NamedTempFile::new_in(dir).map_err(|e|e.to_string())?;
+    {let mut wav=hound::WavWriter::new(std::io::BufWriter::new(tmp.as_file_mut()),hound::WavSpec{channels:2,sample_rate:super::RATE,bits_per_sample:16,sample_format:hound::SampleFormat::Int}).map_err(|e|e.to_string())?;
+        let mut sink=|frame:[f32;2]|->Result<(),String>{for v in frame{if !v.is_finite(){return Err("Non-finite rack mix".into());}wav.write_sample((v.clamp(-1.,1.)*i16::MAX as f32).round()as i16).map_err(|e|e.to_string())?;}Ok(())};
+        if let Some(master)=rack.iter().find(|x|x.track.is_none()){aligned_stream(master,&mut source,&mut sink)?;}else{while let Some(x)=source()?{sink(x)?;}}
+        wav.finalize().map_err(|e|e.to_string())?;
+    }
+    tmp.as_file().sync_all().map_err(|e|e.to_string())?;tmp.persist(output).map_err(|e|e.to_string())?;Ok(())
+}
+
+pub fn read_rack(path:&Path)->Result<Vec<RackSpec>,String>{use std::io::Read;let mut data=Vec::new();
+    std::fs::File::open(path).map_err(|e|e.to_string())?.take(8*1024*1024+1).read_to_end(&mut data).map_err(|e|e.to_string())?;
+    if data.len()>8*1024*1024{return Err("Rack request too large".into());}
+    let rack:Vec<RackSpec>=serde_json::from_slice(&data).map_err(|e|e.to_string())?;validate_rack(&rack)?;Ok(rack)
+}

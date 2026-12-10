@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.13 — multiple native inserts
+- Dedicated Windows export worker stack; up to four simultaneous native inserts with independent bypass and latency alignment.
+- Multi-channel/master float streaming export with temporary files and atomic failure protection.
+- Regression test for multi-channel/master rack processing and duplicate target rejection.
+
+
 ## 1.0.0-rc.12 — aligned channel insert
 - Fix RC11 preset dialog return type.
 - Split post-fader channel rendering and final mix; delay routing and automation metadata alongside audio.

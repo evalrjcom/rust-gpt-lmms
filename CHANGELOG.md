@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.20 — experimental VST3 offline effect
+- Trusted VST3 binary/bundle scan and class identity validation using pinned Rust bindings.
+- Offline stereo processing, bounded fixed latency compensation, wet mix and undoable clip render.
+- Original native VST3 fixture and cross-platform worker integration regression.
+
+
 ## 1.0.0-rc.19 — native floating editor
 - Stopped-transport floating CLAP GUI worker, timer/main-thread callbacks and parameter flush.
 - Apply/cancel native editor state into portable saved rack; failure leaves prior settings.

@@ -1,6 +1,6 @@
 [package]
 name = "rust-gpt-lmms"
-version = "1.0.0-rc.19"
+version = "1.0.0-rc.20"
 edition = "2021"
 description = "Independent LMMS-inspired music workstation"
 
@@ -24,6 +24,7 @@ cpal = { version = "0.15.3", optional = true }
 midir = { version = "0.10", optional = true }
 tempfile = "3"
 clap-sys = "=0.5.0"
+vst3 = "=0.3.0"
 libloading = "0.8"
 dirs = { version = "6", optional = true }
 
@@ -35,4 +36,9 @@ required-features = ["desktop"]
 [[example]]
 name = "clap_fixture"
 path = "fixtures/clap_fixture.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "vst3_fixture"
+path = "fixtures/vst3_fixture.rs"
 crate-type = ["cdylib"]

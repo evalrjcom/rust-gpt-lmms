@@ -20,7 +20,7 @@ fn text(s: &str,x: i32,y: i32,w: i32,h: i32,col: u32) {
     draw::draw_text2(s,x,y,w,h,Align::Left | Align::Inside);
 }
 #[derive(Clone, Copy)]
-enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8), Page(usize), Swing(f32), Metronome(bool), Auto(bool,usize,Option<f32>), ResizeNote(usize,usize,usize), AudioSlot(usize), Warp(usize), Fx(usize,f32), Bus(u8), MixerFx(usize,f32), SfLoad, SfRemove, SfPreset(usize), SfPage(i32), TrackPage(usize), PitchPage(usize), ImportSongMidi, ImportLmms, RenameTrack, Autosave, Quit, Smoke(usize), MonitorToggle, CapturePoll, CaptureFinish, ClapEffect, ClapInstrument, LiveClapSelect, LiveClapBypass, LiveClapRemove, LiveClapRelink, LiveClapEditor, CancelExport }
+enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8), Page(usize), Swing(f32), Metronome(bool), Auto(bool,usize,Option<f32>), ResizeNote(usize,usize,usize), AudioSlot(usize), Warp(usize), Fx(usize,f32), Bus(u8), MixerFx(usize,f32), SfLoad, SfRemove, SfPreset(usize), SfPage(i32), TrackPage(usize), PitchPage(usize), ImportSongMidi, ImportLmms, RenameTrack, Autosave, Quit, Smoke(usize), MonitorToggle, CapturePoll, CaptureFinish, ClapEffect, Vst3Effect, ClapInstrument, LiveClapSelect, LiveClapBypass, LiveClapRemove, LiveClapRelink, LiveClapEditor, CancelExport }
 struct State {
     p: Project, selected: usize, playhead: Arc<AtomicUsize>,
     undo: Vec<Project>, redo: Vec<Project>,
@@ -140,6 +140,15 @@ fn plugin_worker()->Option<Result<(),String>>{
     use rust_gpt_lmms::clap_effect;
     let args:Vec<_>=std::env::args_os().collect();
     match args.get(1).and_then(|a|a.to_str()){
+        Some("--vst3-scan")=>Some((||{if args.len()!=4{return Err("Invalid VST3 scan arguments".into());}
+            let list=unsafe{rust_gpt_lmms::vst3_effect::scan(std::path::Path::new(&args[2]))}?;
+            std::fs::write(&args[3],serde_json::to_vec(&list).map_err(|e|e.to_string())?).map_err(|e|e.to_string())})()),
+        Some("--vst3-render")=>Some((||{if args.len()!=8{return Err("Invalid VST3 render arguments".into());}
+            let index=args[3].to_str().and_then(|x|x.parse::<i32>().ok()).ok_or("Invalid class index")?;
+            let id=args[4].to_str().ok_or("Invalid class identity")?;let wet=args[7].to_str().and_then(|x|x.parse::<f32>().ok()).ok_or("Invalid wet mix")?;
+            let pcm=clap_effect::read_pcm(std::path::Path::new(&args[5]))?;
+            let output=unsafe{rust_gpt_lmms::vst3_effect::process(std::path::Path::new(&args[2]),index,id,&pcm,wet)}?;
+            clap_effect::write_pcm(std::path::Path::new(&args[6]),&output)})()),
         Some("--clap-scan")=>Some((||{if args.len()!=4{return Err("Invalid scan arguments".into());}let path=std::path::Path::new(&args[2]);let out=std::path::Path::new(&args[3]);
             let list=unsafe{clap_effect::scan(path)}?;let data=serde_json::to_vec(&list).map_err(|e|e.to_string())?;std::fs::write(out,data).map_err(|e|e.to_string())})()),
         Some("--clap-params")=>Some((||{if args.len()!=5{return Err("Invalid parameter arguments".into());}
@@ -292,6 +301,33 @@ fn render_clap_pattern(pattern:rust_gpt_lmms::Pattern,bpm:u16,swing:f32,bar:u8)-
     let pcm=clap_effect::read_pcm(&output)?;let expected=(240.0/bpm as f64*RATE as f64).round()as usize;if pcm.len()!=expected{return Err("Unexpected instrument duration".into());}
     let mut a=AudioClip::from_pcm(format!("CLAP: {}",d.name),pcm,bar)?;a.fade=0;Ok(Some(a))
 }
+fn apply_vst3_effect(clip:&AudioClip)->Result<Option<AudioClip>,String>{
+    use std::ffi::OsStr;use rust_gpt_lmms::{clap_effect,vst3_effect};
+    let path=match dialog::choice2_default("Select a trusted VST3 effect library or bundle","Cancel","Binary file","Bundle folder"){
+        Some(1)=>{let Some(p)=file(false,if cfg!(target_os="linux"){"*.so"}else{"*.vst3"})else{return Ok(None);};p},
+        Some(2)=>{let mut d=dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseDir);d.show();let p=d.filename();if p.as_os_str().is_empty(){return Ok(None);}p},
+        _=>return Ok(None)
+    };
+    let path=path.canonicalize().map_err(|e|e.to_string())?;
+    if dialog::choice2_default("Native VST3 libraries run with your privileges. Only scan trusted files. Offline stereo effects only; default settings.","Cancel","Trust and scan","")!=Some(1){return Ok(None);}
+    let tmp=tempfile::tempdir().map_err(|e|e.to_string())?;let scan=tmp.path().join("classes.json");let input=tmp.path().join("input.raw");let output=tmp.path().join("output.raw");
+    run_worker(&[OsStr::new("--vst3-scan"),path.as_os_str(),scan.as_os_str()])?;
+    let list:Vec<vst3_effect::Descriptor>=clap_effect::read_json(&scan)?;
+    if list.is_empty(){return Err("No VST3 audio classes found".into());}
+    let index=if list.len()==1{list[0].index}else{
+        let names=list.iter().take(32).map(|d|format!("{}: {}",d.index,d.name)).collect::<Vec<_>>().join("\n");
+        let Some(answer)=dialog::input_default(&format!("Choose VST3 effect class:\n{names}"),&list[0].index.to_string())else{return Ok(None);};
+        answer.trim().parse::<i32>().map_err(|_|"Invalid class index")?
+    };
+    let d=list.iter().find(|d|d.index==index).ok_or("Class not listed")?;
+    let Some(wet)=dialog::input_default("Effect wet mix (0–100 percent)","100")else{return Ok(None);};
+    let wet=wet.trim().parse::<f32>().map_err(|_|"Invalid wet mix")?/100.;if !wet.is_finite()||!(0.0..=1.).contains(&wet){return Err("Invalid wet mix".into());}
+    let pcm:Vec<[i16;2]>=(0..clip.frames()).map(|i|clip.sample(i).unwrap_or([0.;2]).map(|x|(x.clamp(-1.,32767./32768.)*32768.).round()as i16)).collect();
+    clap_effect::write_pcm(&input,&pcm)?;
+    run_worker(&[OsStr::new("--vst3-render"),path.as_os_str(),OsStr::new(&index.to_string()),OsStr::new(&d.id),input.as_os_str(),output.as_os_str(),OsStr::new(&wet.to_string())])?;
+    let pcm=clap_effect::read_pcm(&output)?;if pcm.len()!=clip.frames(){return Err("VST3 effect changed duration".into());}
+    let mut result=AudioClip::from_pcm(format!("{} + {}",clip.name,d.name),pcm,clip.start_bar)?;result.fade=0;result.sampler=clip.sampler;Ok(Some(result))
+}
 fn apply_clap_effect(clip:&AudioClip)->Result<Option<AudioClip>,String>{
     use std::ffi::OsStr;
     use rust_gpt_lmms::clap_effect::{self,Descriptor,Parameter,Settings};
@@ -432,7 +468,7 @@ fn main() {
     if std::env::args_os().any(|a|a=="--render-stress-test"){if let Err(e)=render_stress(){eprintln!("{e}");std::process::exit(1);}return;}
     // Large project deserialization and render construction need more than
     // the default Windows executable stack in debug builds.
-    if std::env::args_os().nth(1).is_some_and(|a|a.to_string_lossy().starts_with("--clap-")){
+    if std::env::args_os().nth(1).is_some_and(|a|a.to_string_lossy().starts_with("--clap-")||a.to_string_lossy().starts_with("--vst3-")){
         let result=std::thread::Builder::new().name("clap-worker".into()).stack_size(16*1024*1024)
             .spawn(||plugin_worker().unwrap_or_else(||Err("Unknown CLAP command".into())))
             .map_err(|e|e.to_string()).and_then(|h|h.join().map_err(|_|"CLAP worker panicked".to_string())).and_then(|r|r);
@@ -465,7 +501,7 @@ fn desktop_main(){
     let mut capture:Option<(usize,usize,bool,devices::Capture,Option<Sink>)>=None;
     let mut export:Option<export_job::Job>=None;
     let mut midi_input:Option<midir::MidiInputConnection<()>>=None;
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC19");
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC20");
     win.set_color(c(BG));
     let mut viewport=fltk::group::Scroll::new(0,0,1120,768,"");
     viewport.set_type(fltk::group::ScrollType::Both);
@@ -593,6 +629,7 @@ fn desktop_main(){
                 for (j,label,v) in [(0,"Trim start",a.trim_start as f32/n),(1,"Trim end",a.trim_end as f32/n),(2,"Fade (0–2s)",a.fade as f32/2000.)] {let yy=y+440+j*32;text(label,x+10,yy,120,25,TEXT);rect(x+140,yy+8,700,10,LINE);rect(x+140,yy+8,(700.*v)as i32,10,BLUE);}
                 rect(x+865,y+445,212,45,if a.sampler{0x35634f}else{PANEL});text("Toggle sample instrument",x+875,y+445,200,45,TEXT);
                 rect(x+10,y+535,240,28,0x365273);text("Process clip with CLAP effect",x+18,y+535,230,28,TEXT);
+                rect(x+550,y+535,280,28,0x365273);text("Process clip with VST3 effect",x+558,y+535,272,28,TEXT);
                 for (i,n) in ["1 bar","2 bars","4 bars","Reset"].into_iter().enumerate(){let xx=x+865+(i%2)as i32*106;let yy=y+494+(i/2)as i32*31;rect(xx,yy,101,28,LINE);text(n,xx+10,yy,90,28,TEXT);}
             }else{text("No audio on selected track. Choose Import WAV.",x+8,y+430,1000,30,TEXT);}
             rect(x+270,y+535,260,28,0x365273);text("Render pattern with CLAP instrument",x+276,y+535,252,28,TEXT);
@@ -731,6 +768,7 @@ fn desktop_main(){
             if (45..397).contains(&y) {let t=toff+((y-45)/44)as usize;s.send(Msg::Select(t));if (180..1084).contains(&x){s.send(Msg::AudioBar(offset+((x-180)/113)as usize));}}
             else if (10..250).contains(&x)&&(535..563).contains(&y){s.send(Msg::ClapEffect);}
             else if (270..530).contains(&x)&&(535..563).contains(&y){s.send(Msg::ClapInstrument);}
+            else if (550..830).contains(&x)&&(535..563).contains(&y){s.send(Msg::Vst3Effect);}
             else if (665..1065).contains(&x)&&(402..432).contains(&y){s.send(Msg::AudioSlot(((x-665)/100)as usize));}
             else if (865..1077).contains(&x)&&(494..556).contains(&y){let i=((y-494)/31)*2+(x-865)/106;s.send(Msg::Warp([1,2,4,0][i as usize]));}
             else if (140..840).contains(&x)&&(440..536).contains(&y){let j=(y-440)/32;let v=(x-140)as f32/700.;s.send(if j==2{Msg::AudioFade((v*2000.)as u16)}else{Msg::AudioTrim(j==0,v)});}
@@ -1018,6 +1056,7 @@ fn desktop_main(){
                         }
                     }
                 }
+                Msg::Vst3Effect=>{if st.recording{status.set_label("Finish recording before processing clips");}else if let Some(clip)=st.p.tracks[t].clip(aslot).cloned(){if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);match apply_vst3_effect(&clip){Ok(Some(result))=>{st.p.tracks[t].set_clip(aslot,Some(result));dirty=true;status.set_label("VST3 effect rendered; Undo restores previous clip");},Ok(None)=>{},Err(e)=>status.set_label(&e)}}else{status.set_label("Select an audio clip first");}}
                 Msg::ClapEffect=>{if st.recording{status.set_label("Finish recording before processing clips");}else if let Some(clip)=st.p.tracks[t].clip(aslot).cloned(){if let Some(a)=audio.as_mut(){a.stop();}st.playhead.store(0,Ordering::Relaxed);match apply_clap_effect(&clip){Ok(Some(result))=>{st.p.tracks[t].set_clip(aslot,Some(result));dirty=true;status.set_label("CLAP effect rendered; Undo restores previous clip");},Ok(None)=>{},Err(e)=>status.set_label(&e)}}else{status.set_label("Select an audio clip first");}}
                 Msg::Warp(bars)=>{let target=(bars as f64*240./st.p.bpm as f64*RATE as f64).round()as usize;if let Some(a)=st.p.tracks[t].clip_mut(aslot){if bars==0{a.warped=None;dirty=true;}else{match a.warp_to(target){Ok(())=>dirty=true,Err(e)=>status.set_label(&e)}}}}
                 Msg::AudioBar(b)=>if let Some(a)=st.p.tracks[t].clip_mut(aslot){a.start_bar=b as u8;dirty=true;},
@@ -1087,7 +1126,7 @@ fn desktop_main(){
             if dirty {
                 if st.undo.len() >= 64 { st.undo.remove(0); }
                 st.undo.push(before); st.redo.clear();unsaved=true;
-                if !matches!(m,Msg::ImportSongMidi|Msg::ImportLmms|Msg::ImportMidi|Msg::Capture|Msg::CaptureFinish|Msg::ClapEffect|Msg::ClapInstrument|Msg::LiveClapSelect|Msg::LiveClapBypass|Msg::LiveClapRemove|Msg::LiveClapEditor){status.set_label("Edited • Playback updates live; save to keep changes.");}
+                if !matches!(m,Msg::ImportSongMidi|Msg::ImportLmms|Msg::ImportMidi|Msg::Capture|Msg::CaptureFinish|Msg::ClapEffect|Msg::Vst3Effect|Msg::ClapInstrument|Msg::LiveClapSelect|Msg::LiveClapBypass|Msg::LiveClapRemove|Msg::LiveClapEditor){status.set_label("Edited • Playback updates live; save to keep changes.");}
             }
             if dirty || matches!(m,Msg::Undo|Msg::Redo|Msg::New|Msg::Demo|Msg::Open) {
                 let saved_project=st.p.clone();reconcile_native(&saved_project,&mut st.live_clap);
@@ -1095,7 +1134,7 @@ fn desktop_main(){
             }
             refresh(&st,&mut selected,&mut voice,&mut gain,&mut pan,&mut mute,&mut solo,&mut bpm,&mut master);
             pattern.set_value(st.p.preview as i32);page.set_value(st.page as i32);track_page.set_value(st.track_page as i32);pitch_page.set_value(st.pitch_page as i32);swing.set_value(st.p.swing as f64);metro.set_value(st.p.metronome);
-            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC19 *"}else{"Rust GPT LMMS — 1.0 RC19"});
+            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC20 *"}else{"Rust GPT LMMS — 1.0 RC20"});
             drop(st); editor.redraw();
         }
     }

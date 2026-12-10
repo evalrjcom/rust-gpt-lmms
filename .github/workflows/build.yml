@@ -51,6 +51,22 @@ jobs:
           Copy-Item target/debug/examples/clap_fixture.dll "$env:RUNNER_TEMP/gain.clap"
           $env:RGM_CLAP_FIXTURE = "$env:RUNNER_TEMP/gain.clap"
           cargo test --test clap_worker
+      - name: Compile original VST3 test fixture
+        run: cargo build --example vst3_fixture
+      - name: Linux VST3 worker integration
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p "$RUNNER_TEMP/Gain.vst3/Contents/x86_64-linux"
+          cp target/debug/examples/libvst3_fixture.so "$RUNNER_TEMP/Gain.vst3/Contents/x86_64-linux/Gain.so"
+          RGM_VST3_FIXTURE="$RUNNER_TEMP/Gain.vst3" cargo test --test vst3_worker
+      - name: Windows VST3 worker integration
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/Gain.vst3/Contents/x86_64-win"
+          Copy-Item target/debug/examples/vst3_fixture.dll "$env:RUNNER_TEMP/Gain.vst3/Contents/x86_64-win/Gain.vst3"
+          $env:RGM_VST3_FIXTURE = "$env:RUNNER_TEMP/Gain.vst3"
+          cargo test --test vst3_worker
       - run: cargo build --release
       - name: Windows dense render stress test
         if: runner.os == 'Windows'

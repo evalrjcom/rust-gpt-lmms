@@ -92,3 +92,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC19 floating native editor milestone
 - RC18 published after all core, desktop and release jobs passed. Add experimental stopped-transport floating CLAP editor worker with main-thread callbacks, bounded timers, inactive parameter flush and atomic preset/state capture. Test-only GUI ABI fixture validates close and state round-trip; real third-party editor windows, embedded GUI, VST3, physical devices and remaining release gates are open.
+
+## RC20 first VST3 processing milestone
+- RC19 passed all CI/release jobs. Implement experimental VST3 x64 bundle discovery, module/factory/component lifecycle and offline stereo effects using pinned generated Rust bindings; fixed latency, wet mix, worker isolation and Undo. Original native gain fixture runs on Windows and Linux CI. VST3 live rack/instruments/controller/state/editor, third-party compatibility and hardware gates remain open.

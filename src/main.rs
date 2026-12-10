@@ -203,6 +203,11 @@ fn main() {
     if std::env::args().any(|a|a=="--audio-smoke-test"){
         if let Err(e)=audio_smoke(){eprintln!("{e}");std::process::exit(1);}return;
     }
+    desktop_main();
+}
+// Keep the large GUI stack frame out of the headless worker entry point.
+#[inline(never)]
+fn desktop_main(){
     let application = app::App::default().with_scheme(app::Scheme::Gtk);
     app::background(23,28,37); app::foreground(228,235,244); app::background2(35,43,56);
     let (s,r) = app::channel::<Msg>();

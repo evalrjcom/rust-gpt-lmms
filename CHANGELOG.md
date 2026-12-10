@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.28 — consolidated native editor qualification
+- Embedded CLAP fallback and Linux POSIX FD service.
+- VST3 frame resize and bounded Linux run-loop callbacks.
+- Independent native editor lifecycle and preset recall qualification.
+
+
 ## 1.0.0-rc.27 — consolidated independent instrument corrections
 - Mono/stereo instrument negotiation and dual-mono routing in CLAP/VST3.
 - CLAP MIDI 1.0 note dialect with preserved offsets.

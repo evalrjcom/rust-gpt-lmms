@@ -820,12 +820,12 @@ pub unsafe fn export_native_stems(dir:&Path,p:&super::Project,mode:super::Mode,r
 /// editor process's main thread. No project ever launches an editor itself.
 pub mod editor {
     use super::*;
-    use clap_sys::ext::{gui::{clap_host_gui,clap_plugin_gui},timer_support::{clap_host_timer_support,clap_plugin_timer_support},params::clap_host_params};
+    use clap_sys::ext::{gui::{clap_host_gui,clap_plugin_gui,clap_window,clap_window_handle},timer_support::{clap_host_timer_support,clap_plugin_timer_support},params::clap_host_params};
     use std::{sync::{Mutex,atomic::{AtomicU8,AtomicU32}},time::{Duration,Instant}};
     #[derive(Clone,Copy,PartialEq,Eq)]pub enum Action{Continue,Apply,Cancel}
     struct Timer{id:u32,period:Duration,next:Instant}
     #[repr(C)]
-    struct EditorHost{base:Requests,closed:AtomicU8,flush:AtomicBool,timers:Mutex<Vec<Timer>>,next_id:AtomicU32}
+    struct EditorHost{base:Requests,closed:AtomicU8,flush:AtomicBool,timers:Mutex<Vec<Timer>>,next_id:AtomicU32,#[cfg(target_os="linux")]fds:Mutex<Vec<(i32,u32)>>}
     unsafe fn ctx(h:*const clap_host)->&'static EditorHost{&*((*h).host_data as *const EditorHost)}
     unsafe extern "C" fn gui_closed(h:*const clap_host,destroyed:bool){ctx(h).closed.store(if destroyed{2}else{1},Ordering::Release);}
     unsafe extern "C" fn gui_hide(h:*const clap_host)->bool{ctx(h).closed.store(1,Ordering::Release);true}
@@ -847,9 +847,27 @@ pub mod editor {
     unsafe extern "C" fn param_clear(_: *const clap_host,_:u32,_:u32){}
     unsafe extern "C" fn param_flush(h:*const clap_host){ctx(h).flush.store(true,Ordering::Release);}
     static PARAMS:clap_host_params=clap_host_params{rescan:Some(param_rescan),clear:Some(param_clear),request_flush:Some(param_flush)};
+    #[cfg(target_os="linux")]
+    use clap_sys::ext::posix_fd_support::{clap_host_posix_fd_support,clap_plugin_posix_fd_support};
+    #[cfg(target_os="linux")]
+    unsafe extern "C" fn register_fd(h:*const clap_host,fd:i32,flags:u32)->bool{
+        if fd<0||flags==0||flags&!7!=0{return false;}let Ok(mut fds)=ctx(h).fds.lock()else{return false;};
+        if fds.len()>=64||fds.iter().any(|x|x.0==fd){return false;}fds.push((fd,flags));true
+    }
+    #[cfg(target_os="linux")]
+    unsafe extern "C" fn modify_fd(h:*const clap_host,fd:i32,flags:u32)->bool{
+        if flags==0||flags&!7!=0{return false;}let Ok(mut fds)=ctx(h).fds.lock()else{return false;};
+        if let Some(x)=fds.iter_mut().find(|x|x.0==fd){x.1=flags;true}else{false}
+    }
+    #[cfg(target_os="linux")]
+    unsafe extern "C" fn unregister_fd(h:*const clap_host,fd:i32)->bool{
+        let Ok(mut fds)=ctx(h).fds.lock()else{return false;};let n=fds.len();fds.retain(|x|x.0!=fd);fds.len()!=n
+    }
+    #[cfg(target_os="linux")]
+    static FDS:clap_host_posix_fd_support=clap_host_posix_fd_support{register_fd:Some(register_fd),modify_fd:Some(modify_fd),unregister_fd:Some(unregister_fd)};
     unsafe extern "C" fn editor_extension(_: *const clap_host,id:*const c_char)->*const c_void{
         if id.is_null(){return ptr::null();}
-        match CStr::from_ptr(id).to_bytes(){b"clap.gui"=>(&GUI as *const clap_host_gui).cast(),b"clap.timer-support"=>(&TIMERS as *const clap_host_timer_support).cast(),b"clap.params"=>(&PARAMS as *const clap_host_params).cast(),_=>ptr::null()}
+        match CStr::from_ptr(id).to_bytes(){b"clap.gui"=>(&GUI as *const clap_host_gui).cast(),b"clap.timer-support"=>(&TIMERS as *const clap_host_timer_support).cast(),b"clap.params"=>(&PARAMS as *const clap_host_params).cast(),#[cfg(target_os="linux")]b"clap.posix-fd-support"=>(&FDS as *const clap_host_posix_fd_support).cast(),_=>ptr::null()}
     }
     // The editor is inactive; acknowledge parameter notifications without
     // recording automation. Parameter values/state are captured after closing.
@@ -875,12 +893,14 @@ pub mod editor {
     /// # Safety
     /// Trusted native code only, in the editor worker on its main thread.
     /// Pump must process native window messages and return a user decision.
-    pub unsafe fn edit(path:&Path,index:u32,settings:&Settings,mut pump:impl FnMut()->Action)->Result<Option<Settings>,String>{
+    pub unsafe fn edit(path:&Path,index:u32,settings:&Settings,pump:impl FnMut()->Action)->Result<Option<Settings>,String>{edit_with_parent(path,index,settings,None,pump)}
+    /// Trusted native worker only. Parent factory is called only for embedded editors.
+    pub unsafe fn edit_with_parent(path:&Path,index:u32,settings:&Settings,mut parent:Option<&mut dyn FnMut(u32,u32)->Result<usize,String>>,mut pump:impl FnMut()->Action)->Result<Option<Settings>,String>{
         settings.validate_clap()?;
         let entry=Entry::open(path)?;let factory=entry.factory()?;
         let d=list(factory)?.into_iter().find(|d|d.index==index).ok_or("Plugin index unavailable")?;
         if d.id!=settings.plugin_id{return Err("Plugin identity mismatch".into());}
-        let mut context=EditorHost{base:Requests{restart:AtomicBool::new(false),callback:AtomicBool::new(false)},closed:AtomicU8::new(0),flush:AtomicBool::new(false),timers:Mutex::new(Vec::new()),next_id:AtomicU32::new(1)};
+        let mut context=EditorHost{base:Requests{restart:AtomicBool::new(false),callback:AtomicBool::new(false)},closed:AtomicU8::new(0),flush:AtomicBool::new(false),timers:Mutex::new(Vec::new()),next_id:AtomicU32::new(1),#[cfg(target_os="linux")]fds:Mutex::new(Vec::new())};
         let mut host=host_for(&mut context.base);host.host_data=(&mut context as *mut EditorHost).cast();host.get_extension=Some(editor_extension);
         let instance=instance_for(factory,&host,&d.id)?;let p=instance.raw;let raw=&*p;
         if let Some(state)=&settings.native_state{load_state(p,state)?;}
@@ -898,19 +918,40 @@ pub mod editor {
         #[cfg(target_os="linux")]let api=b"x11\0";
         #[cfg(not(any(target_os="windows",target_os="linux")))]let api=b"unsupported\0";
         let supported=gui.is_api_supported.ok_or("Missing editor API check")?;
-        let api=if supported(p,api.as_ptr().cast(),true){api.as_ptr().cast()}else if supported(p,ptr::null(),true){ptr::null()}else{return Err("Plugin does not support a floating native editor on this platform".into());};
+        let (api,floating)=if supported(p,api.as_ptr().cast(),true){(api.as_ptr().cast(),true)}
+        else if supported(p,ptr::null(),true){(ptr::null(),true)}
+        else if parent.is_some()&&supported(p,api.as_ptr().cast(),false){(api.as_ptr().cast(),false)}
+        else{return Err("Plugin does not support the available native editor APIs".into());};
         if gui.destroy.is_none()||gui.hide.is_none(){return Err("Incomplete editor lifecycle".into());}
-        if !gui.create.ok_or("Missing editor create")?(p,api,true){return Err("Editor creation failed".into());}
+        if !gui.create.ok_or("Missing editor create")?(p,api,floating){return Err("Editor creation failed".into());}
         let guard=GuiGuard{p,gui,closed:&context.closed};
-        if let Some(title)=gui.suggest_title{let text=CString::new(format!("Rust GPT LMMS — {}",d.name)).map_err(|_|"Invalid editor title")?;title(p,text.as_ptr());}
+        if !floating{
+            let(mut w,mut h)=(0,0);if !gui.get_size.ok_or("Missing editor size")?(p,&mut w,&mut h)||!(64..=1600).contains(&w)||!(64..=1000).contains(&h){return Err("Invalid embedded editor size".into());}
+            let handle=parent.as_mut().ok_or("Missing native parent")?(w,h)?;if handle==0{return Err("Null native parent".into());}
+            #[cfg(target_os="windows")]let specific=clap_window_handle{win32:handle as *mut c_void};
+            #[cfg(not(target_os="windows"))]let specific=clap_window_handle{x11:handle as _};
+            let window=clap_window{api,specific};if !gui.set_parent.ok_or("Missing embedded editor parent")?(p,&window){return Err("Plugin parent attachment failed".into());}
+        }
+        if floating{if let Some(title)=gui.suggest_title{let text=CString::new(format!("Rust GPT LMMS — {}",d.name)).map_err(|_|"Invalid editor title")?;title(p,text.as_ptr());}}
         if !gui.show.ok_or("Missing editor show")?(p){return Err("Editor show failed".into());}
         let timer=(ext(p,b"clap.timer-support\0".as_ptr().cast())as *const clap_plugin_timer_support).as_ref().and_then(|x|x.on_timer);
+        #[cfg(target_os="linux")]
+        let on_fd=(ext(p,b"clap.posix-fd-support\0".as_ptr().cast())as *const clap_plugin_posix_fd_support).as_ref().and_then(|x|x.on_fd);
         let decision=loop{
             let choice=pump();
             if choice!=Action::Continue{break choice;}
             if context.closed.load(Ordering::Acquire)!=0{break Action::Apply;}
             if context.base.callback.swap(false,Ordering::AcqRel){if let Some(f)=raw.on_main_thread{f(p);}}
             if context.flush.swap(false,Ordering::AcqRel){flush(p,&mut events)?;}
+            #[cfg(target_os="linux")]
+            if let Some(callback)=on_fd{
+                let registered=context.fds.lock().map_err(|_|"Editor FD lock poisoned")?.clone();
+                let mut poll:Vec<libc::pollfd>=registered.iter().map(|&(fd,flags)|libc::pollfd{fd,events:(if flags&1!=0{libc::POLLIN}else{0})|(if flags&2!=0{libc::POLLOUT}else{0}),revents:0}).collect();
+                if !poll.is_empty()&&libc::poll(poll.as_mut_ptr(),poll.len()as _,0)>0{for fd in poll{
+                    let flags=(if fd.revents&libc::POLLIN!=0{1}else{0})|(if fd.revents&libc::POLLOUT!=0{2}else{0})|(if fd.revents&(libc::POLLERR|libc::POLLHUP|libc::POLLNVAL)!=0{4}else{0});
+                    if flags!=0&&context.fds.lock().map_err(|_|"Editor FD lock poisoned")?.iter().any(|x|x.0==fd.fd){callback(p,fd.fd,flags);}
+                }}
+            }
             if let Some(on_timer)=timer{
                 let now=Instant::now();let due={
                     let mut timers=context.timers.lock().map_err(|_|"Editor timer lock poisoned")?;

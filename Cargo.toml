@@ -1,6 +1,6 @@
 [package]
 name = "rust-gpt-lmms"
-version = "1.0.0-rc.27"
+version = "1.0.0-rc.28"
 edition = "2021"
 description = "Independent LMMS-inspired music workstation"
 
@@ -42,3 +42,6 @@ crate-type = ["cdylib"]
 name = "vst3_fixture"
 path = "fixtures/vst3_fixture.rs"
 crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

@@ -122,3 +122,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC27 consolidated compatibility corrections
 - RC26 publication verified: 3 Band EQ and MVerb passed both formats, Nekobi failed stereo-only instrument layout. Add mono instrument routing, CLAP MIDI dialect conversion, identity collision guard and require independent instruments in both formats. Physical hardware and native GUI evidence still required.
+
+## RC28 consolidated native GUI qualification
+- RC27 all six independent effect/instrument processing tests and publication passed. Add embedded CLAP fallback, Linux FD services and VST3 host frame/run-loop, independent native GUI apply/cancel and state recall qualification. Do not call stable until physical audio/MIDI and remaining compatibility evidence exists.

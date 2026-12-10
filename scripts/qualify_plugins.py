@@ -64,7 +64,7 @@ def check_stream(raw):
         raise ValueError("silent output from non-silent test")
     return {"latency_frames": latency, "peak": peak, "frames": BLOCKS * BLOCK}
 
-def probe(exe, kind, role, path):
+def probe(exe, kind, role, path, test_gui=False):
     out = {"format": kind, "role": role, "path": str(path), "passed": False}
     try:
         path = path.resolve(strict=True)
@@ -104,6 +104,23 @@ def probe(exe, kind, role, path):
                     row["stream"] = check_stream(run(exe, command, path, item["index"], preset, data=data))
                     row["passed"] = True
                     out["passed"] = True
+                    if test_gui:
+                        try:
+                            applied, cancelled = tmp / "applied.json", tmp / "cancelled.json"
+                            applied.unlink(missing_ok=True)
+                            cancelled.unlink(missing_ok=True)
+                            run(exe, f"--{kind}-editor-smoke-apply", path, item["index"], preset, applied)
+                            saved = json.loads(applied.read_text(encoding="utf-8"))
+                            if saved["plugin_id"] != item["id"] or saved["wet"] != 1.0:
+                                raise ValueError("editor preset identity mismatch")
+                            run(exe, f"--{kind}-editor-smoke-cancel", path, item["index"], applied, cancelled)
+                            if cancelled.exists():
+                                raise ValueError("cancel unexpectedly published a preset")
+                            row["editor_recall"] = check_stream(run(exe, command, path, item["index"], applied, data=data))
+                            row["editor_passed"] = True
+                        except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                            row["editor_passed"] = False
+                            row["editor_error"] = str(exc)
                 except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as exc:
                     row["error"] = str(exc)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as exc:
@@ -117,6 +134,8 @@ def main():
     parser.add_argument("--plugin", nargs=3, action="append", metavar=("FORMAT", "ROLE", "PATH"), required=True)
     parser.add_argument("--require-effects-both-formats", action="store_true")
     parser.add_argument("--require-instruments-both-formats", action="store_true")
+    parser.add_argument("--test-gui", action="store_true")
+    parser.add_argument("--require-editors-both-formats", action="store_true")
     args = parser.parse_args()
     exe = args.exe.resolve(strict=True)
     if len(args.plugin) > 16:
@@ -125,7 +144,7 @@ def main():
     for kind, role, path in args.plugin:
         if kind not in ("clap", "vst3") or role not in ("effect", "instrument"):
             parser.error("format must be clap/vst3 and role effect/instrument")
-        result = probe(exe, kind, role, Path(path))
+        result = probe(exe, kind, role, Path(path), args.test_gui or args.require_editors_both_formats)
         results.append(result)
         print(json.dumps(result, ensure_ascii=False), flush=True)
     gates = {kind: any(r["format"] == kind and r["role"] == "effect" and r["passed"]
@@ -136,14 +155,15 @@ def main():
         for item in result.get("classes", []):
             ids.setdefault((result["format"], item["id"]), []).append({"name": item["name"], "path": result["path"]})
     collisions = [{"format": kind, "id": ident, "plugins": entries} for (kind, ident), entries in ids.items() if len({e["name"] for e in entries}) > 1]
+    editors = {kind: any(r["format"] == kind and any(c.get("editor_passed") for c in r.get("classes", [])) for r in results) for kind in ("clap", "vst3")}
     report = {"platform": platform.platform(), "commit": os.getenv("GITHUB_SHA"),
               "binary_sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
               "package_versions": os.getenv("RGM_QUALIFICATION_PACKAGES", "not supplied"),
               "results": results, "effect_gate": gates, "instrument_gate": instruments, "identity_collisions": collisions,
-              "physical_hardware_tested": False, "native_gui_tested": False}
+              "physical_hardware_tested": False, "native_gui_tested": args.test_gui or args.require_editors_both_formats, "editor_gate": editors}
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    return 0 if (not args.require_effects_both_formats or all(gates.values())) and (not args.require_instruments_both_formats or all(instruments.values())) else 1
+    return 0 if (not args.require_effects_both_formats or all(gates.values())) and (not args.require_instruments_both_formats or all(instruments.values())) and (not args.require_editors_both_formats or all(editors.values())) else 1
 
 if __name__ == "__main__":
     raise SystemExit(main())

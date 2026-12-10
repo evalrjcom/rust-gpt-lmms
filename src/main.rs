@@ -1,6 +1,7 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 use fltk::{app, button::{Button, CheckButton}, dialog, draw, enums::{Align, Color, Event, Font, FrameType}, frame::Frame, menu::Choice, prelude::*, valuator::{HorValueSlider, ValueInput}, window::Window};
 mod devices;
+mod vst3_gui;
 mod live_insert;
 mod export_job;
 use rodio::{buffer::SamplesBuffer, OutputStream, OutputStreamHandle, Sink, Source};
@@ -476,7 +477,7 @@ fn render_stress()->Result<(),String>{
 // Native GUI workers must initialize and pump windows on their process main
 // thread, not the enlarged-stack audio/render worker thread.
 #[inline(never)]
-fn plugin_editor_worker(fixture:bool)->Result<(),String>{
+fn plugin_editor_worker(fixture:bool,smoke:Option<bool>)->Result<(),String>{
     use rust_gpt_lmms::clap_effect::{self,editor::Action};
     let args:Vec<_>=std::env::args_os().collect();
     if args.len()!=6{return Err("Invalid editor arguments".into());}
@@ -493,14 +494,23 @@ fn plugin_editor_worker(fixture:bool)->Result<(),String>{
         let mut apply=Button::new(12,60,204,32,"Apply and close");apply.set_callback(move |_|tx.send(Action::Apply));
         let mut cancel=Button::new(224,60,204,32,"Cancel");cancel.set_callback(move |_|tx.send(Action::Cancel));
         win.end();win.set_callback(move |_|tx.send(Action::Cancel));win.show();
-        let result=unsafe{clap_effect::editor::edit(path,index,&settings,||{
-            app::check();std::thread::sleep(Duration::from_millis(8));rx.recv().unwrap_or(Action::Continue)
-        })};win.hide();result?
+        let mut embedded=None;
+        let mut create_parent=|w:u32,h:u32|->Result<usize,String>{
+            let mut parent=Window::new(80,220,w as i32,h as i32,"CLAP native editor");parent.end();parent.set_callback(move |_|tx.send(Action::Cancel));parent.show();app::check();
+            let handle=parent.raw_handle()as usize;embedded=Some(parent);Ok(handle)
+        };
+        let began=std::time::Instant::now();
+        let result=unsafe{clap_effect::editor::edit_with_parent(path,index,&settings,Some(&mut create_parent),||{
+            app::check();std::thread::sleep(Duration::from_millis(8));
+            if let Some(apply)=smoke{if began.elapsed()>Duration::from_millis(750){return if apply{Action::Apply}else{Action::Cancel};}}
+            rx.recv().unwrap_or(Action::Continue)
+        })};
+        if let Some(mut parent)=embedded{parent.hide();}win.hide();result?
     };
     if let Some(s)=result{clap_effect::save_settings(output,&s)?;}Ok(())
 }
 #[inline(never)]
-fn vst3_editor_worker()->Result<(),String>{
+fn vst3_editor_worker(smoke:Option<bool>)->Result<(),String>{
     use vst3::{ComPtr,Steinberg::{IPlugView,IPlugViewTrait,ViewRect,kResultOk}};
     use rust_gpt_lmms::{clap_effect,vst3_effect};
     let args:Vec<_>=std::env::args_os().collect();if args.len()!=6{return Err("Invalid VST3 editor arguments".into());}
@@ -508,7 +518,7 @@ fn vst3_editor_worker()->Result<(),String>{
     let settings=clap_effect::read_json::<clap_effect::Settings>(std::path::Path::new(&args[4]))?;
     let _application=app::App::default().with_scheme(app::Scheme::Gtk);
     let result=unsafe{vst3_effect::configure(path,index,&settings,|controller,params|{
-        let choice=dialog::choice2_default("VST3 stopped-transport editor","Cancel","Parameter values","Native window");
+        let choice=if smoke.is_some(){Some(2)}else{dialog::choice2_default("VST3 stopped-transport editor","Cancel","Parameter values","Native window")};
         if choice==Some(1){
             let labels=params.iter().take(24).map(|p|format!("{}: {} = {:.4} ({} steps)",p.id,p.name,p.value,p.steps)).collect::<Vec<_>>().join("\n");
             let Some(text)=dialog::input_default(&format!("Enter normalized ID=value pairs (0–1).\n{labels}"),"")else{return Ok(None);};
@@ -529,13 +539,17 @@ fn vst3_editor_worker()->Result<(),String>{
         let mut apply=Button::new(10,12,185,48,"Apply");apply.set_callback(move |_|tx.send(true));
         let mut cancel=Button::new(205,12,185,48,"Cancel");cancel.set_callback(move |_|tx.send(false));controls.end();controls.set_callback(move |_|tx.send(false));
         let mut window=Window::new(80,175,w,h,"VST3 native editor");window.end();window.set_callback(move |_|tx.send(false));window.show();controls.show();app::check();
+        let host=vst3_gui::FrameHost::new(window.clone());let frame=host.to_com_ptr::<vst3::Steinberg::IPlugFrame>().ok_or("Cannot allocate VST3 frame")?;
+        if view.setFrame(frame.as_ptr())!=kResultOk{return Err("Native editor frame rejected".into());}
         let parent=window.raw_handle()as *mut std::ffi::c_void;
-        if view.attached(parent,api.as_ptr().cast())!=kResultOk{window.hide();controls.hide();return Err("Native editor attachment failed".into());}
-        let accepted=loop{app::check();if let Some(value)=rx.recv(){break value;}std::thread::sleep(Duration::from_millis(8));};
-        let removed=view.removed();window.hide();controls.hide();if removed!=kResultOk{return Err("Native editor removal failed".into());}
+        if view.attached(parent,api.as_ptr().cast())!=kResultOk{let _=view.setFrame(std::ptr::null_mut());host.clear();window.hide();controls.hide();return Err("Native editor attachment failed".into());}
+        let began=std::time::Instant::now();
+        let accepted=loop{app::check();host.pump();if let Some(value)=rx.recv(){break value;}if let Some(accept)=smoke{if began.elapsed()>Duration::from_millis(750){break accept;}}std::thread::sleep(Duration::from_millis(8));};
+        let removed=view.removed();let _=view.setFrame(std::ptr::null_mut());host.clear();window.hide();controls.hide();if removed!=kResultOk{return Err("Native editor removal failed".into());}
         Ok(if accepted{Some(Vec::new())}else{None})
     })}?;
     if let Some(mut result)=result{
+        if smoke.is_some(){clap_effect::save_settings(std::path::Path::new(&args[5]),&result)?;return Ok(());}
         let existing=result.automation.iter().map(|p|format!("{}:{}={}",p.frame as f64/rust_gpt_lmms::RATE as f64,p.id,p.value)).collect::<Vec<_>>().join(", ");
         let choice=dialog::choice2_default("VST3 automation: seconds from playback/export start; normalized values. Points repeat on a new transport start.","Keep points","Edit points","Clear points");
         if choice==Some(2){result.automation.clear();}
@@ -656,9 +670,14 @@ fn main() {
         if let Err(e)=result{eprintln!("{e}");std::process::exit(1);}return;
     }
     if command.as_deref().is_some_and(|v|v=="--automation-gui-smoke"){if let Err(e)=automation_gui_smoke(){eprintln!("{e}");std::process::exit(1);}return;}
-    if command.as_deref().is_some_and(|v|v=="--vst3-editor"){if let Err(e)=vst3_editor_worker(){eprintln!("VST3 editor: {e}");std::process::exit(1);}return;}
+    if command.as_deref().is_some_and(|v|v=="--clap-editor-smoke-apply"||v=="--clap-editor-smoke-cancel"||v=="--vst3-editor-smoke-apply"||v=="--vst3-editor-smoke-cancel"){
+        let cmd=command.as_ref().unwrap().to_string_lossy();let apply=cmd.ends_with("-apply");
+        let result=if cmd.starts_with("--clap"){plugin_editor_worker(false,Some(apply))}else{vst3_editor_worker(Some(apply))};
+        if let Err(e)=result{eprintln!("Native GUI qualification: {e}");std::process::exit(1);}return;
+    }
+    if command.as_deref().is_some_and(|v|v=="--vst3-editor"){if let Err(e)=vst3_editor_worker(None){eprintln!("VST3 editor: {e}");std::process::exit(1);}return;}
     if command.as_deref().is_some_and(|v|v=="--clap-editor"||v=="--clap-editor-fixture"){
-        if let Err(e)=plugin_editor_worker(command.as_deref().is_some_and(|v|v=="--clap-editor-fixture")){eprintln!("Editor: {e}");std::process::exit(1);}return;
+        if let Err(e)=plugin_editor_worker(command.as_deref().is_some_and(|v|v=="--clap-editor-fixture"),None){eprintln!("Editor: {e}");std::process::exit(1);}return;
     }
     if std::env::args_os().any(|a|a=="--render-stress-test"){if let Err(e)=render_stress(){eprintln!("{e}");std::process::exit(1);}return;}
     // Large project deserialization and render construction need more than
@@ -697,7 +716,7 @@ fn desktop_main(){
     let mut capture:Option<(usize,usize,bool,devices::Capture,Option<Sink>)>=None;
     let mut export:Option<export_job::Job>=None;
     let mut midi_input:Option<midir::MidiInputConnection<()>>=None;
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC27");
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC28");
     win.set_color(c(BG));
     let mut viewport=fltk::group::Scroll::new(0,0,1120,768,"");
     viewport.set_type(fltk::group::ScrollType::Both);
@@ -1425,7 +1444,7 @@ fn desktop_main(){
             }
             refresh(&st,&mut selected,&mut voice,&mut gain,&mut pan,&mut mute,&mut solo,&mut bpm,&mut master);
             pattern.set_value(st.p.preview as i32);page.set_value(st.page as i32);track_page.set_value(st.track_page as i32);pitch_page.set_value(st.pitch_page as i32);swing.set_value(st.p.swing as f64);metro.set_value(st.p.metronome);
-            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC27 *"}else{"Rust GPT LMMS — 1.0 RC27"});
+            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC28 *"}else{"Rust GPT LMMS — 1.0 RC28"});
             drop(st); editor.redraw();
         }
     }

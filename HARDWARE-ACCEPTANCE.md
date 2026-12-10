@@ -30,3 +30,12 @@ RC28: independent GUI qualification attempts actual native window creation, even
 RC29 requires every named Linux plugin/format editor to pass automated lifecycle and preset processing before publication. This still does not validate physical audio/MIDI or actual Windows native GUI interactions.
 
 RC30 adds the same independent plugin lifecycle checks on Windows CI as Linux CI. Use the packaged `qualification/plugins.json` to verify the actual per-platform results. Do not substitute CI GUI lifecycle for manual native-editor gestures, physical audio and MIDI, long-duration real-time playback, or clean-machine installation. Record actual observations against the tested commit and package hash.
+
+## Structured final qualification (RC30)
+Use `qualification/hardware-rc30-template.json` as a starting point, preserving its tested commit and package hashes. Every gate starts `not_run`; enter actual physical observations, evidence references, device/driver details and test date. Verify against the exact release archive hashes from GitHub and run:
+
+```
+python scripts/verify_release.py hardware --report qualification/hardware-rc30-template.json --commit 1ba6126d3c0da7c952cdfe04896f132f7c38655f --windows-sha256 301b400c8bbe695547881ffaf0e200bbb7e932c2e17365d8ede65c5673780707 --linux-sha256 f3fbaf8ed93630e0150ebd0e7c83f883a539d28106e83304cfce74751f2ac198
+```
+
+Use the completed copy instead of the empty template. The validator rejects absent/failed gates and mismatched identity; it does not authenticate human claims. Review actual evidence before release. If the binary changes, collect evidence for the new candidate. This branch intentionally does not bump the release version or publish a stable tag.

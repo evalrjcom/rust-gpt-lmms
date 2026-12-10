@@ -15,6 +15,8 @@ jobs:
       - name: Resolve one dependency lock for this candidate
         run: cargo generate-lockfile
       - run: cargo test --locked --no-default-features
+      - name: Qualification validator regression tests
+        run: python3 -m unittest discover -s scripts -p test_verify_release.py
       - uses: actions/upload-artifact@v4
         with:
           name: candidate-cargo-lock
@@ -170,6 +172,8 @@ jobs:
             if (-not (Test-Path (Join-Path $dest $name) -PathType Leaf)) { throw "Missing packaged file $name" }
           }
           if ((Get-Content (Join-Path $dest "BUILD-COMMIT.txt")).Trim() -ne $env:GITHUB_SHA) { throw "Package SHA mismatch" }
+          python scripts/verify_release.py package --root $dest --os windows --commit $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { throw "Package qualification evidence mismatch" }
           $p = Start-Process -FilePath (Join-Path $dest "rust-gpt-lmms.exe") -WorkingDirectory $dest -ArgumentList '--render-stress-test' -PassThru -Wait -NoNewWindow
           if ($p.ExitCode -ne 0) { throw "Packaged binary failed: $($p.ExitCode)" }
       - name: Validate extracted Linux package
@@ -183,6 +187,7 @@ jobs:
           test -s README.md && test -s CHANGELOG.md && test -s HARDWARE-ACCEPTANCE.md
           test -s Cargo.lock && test "$(cat BUILD-COMMIT.txt)" = "$GITHUB_SHA"
           test -s qualification/plugins.json && test -s scripts/qualify_plugins.py
+          python3 "$GITHUB_WORKSPACE/scripts/verify_release.py" package --root . --os linux --commit "$GITHUB_SHA"
           timeout 60s ./rust-gpt-lmms --render-stress-test
           timeout 30s xvfb-run -a ./rust-gpt-lmms --automation-gui-smoke
       - name: Windows executable

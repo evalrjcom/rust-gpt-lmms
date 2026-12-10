@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.17 — responsive export jobs
+- Run WAV and stem exports off the GUI thread using immutable snapshots and parent-owned staging.
+- Single export job, elapsed-time cancel button, bounded worker timeout and reaping.
+- Atomic WAV installation, no-clobber stem publication and cancellation regression tests.
+
+
 ## 1.0.0-rc.16 — native instrument rack and stems
 - Independent native instrument key gates across channel targets.
 - Trusted native instrument state and parameter presets, inactive parameter flush.

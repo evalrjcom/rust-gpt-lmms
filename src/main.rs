@@ -2,8 +2,9 @@
 use fltk::{app, button::{Button, CheckButton}, dialog, draw, enums::{Align, Color, Event, Font, FrameType}, frame::Frame, menu::Choice, prelude::*, valuator::{HorValueSlider, ValueInput}, window::Window};
 mod devices;
 mod live_insert;
+mod export_job;
 use rodio::{buffer::SamplesBuffer, OutputStream, OutputStreamHandle, Sink, Source};
-use rust_gpt_lmms::{Project, ProjectSnapshot, Voice, Mode, TRACKS, PAGE_TRACKS, STEPS, BARS, PAGE_BARS, PATTERNS, PAGE_PATTERNS, PITCHES, PAGE_PITCHES, LOW_NOTE, RATE, LiveSequencer, export_wav, media::{AudioClip, export_stems, AUDIO_SLOTS}};
+use rust_gpt_lmms::{Project, ProjectSnapshot, Voice, Mode, TRACKS, PAGE_TRACKS, STEPS, BARS, PAGE_BARS, PATTERNS, PAGE_PATTERNS, PITCHES, PAGE_PITCHES, LOW_NOTE, RATE, LiveSequencer, media::{AudioClip, AUDIO_SLOTS}};
 use std::{collections::HashMap, cell::RefCell, rc::Rc, path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}, time::Duration};
 
 const BG: u32 = 0x171c25;
@@ -19,7 +20,7 @@ fn text(s: &str,x: i32,y: i32,w: i32,h: i32,col: u32) {
     draw::draw_text2(s,x,y,w,h,Align::Left | Align::Inside);
 }
 #[derive(Clone, Copy)]
-enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8), Page(usize), Swing(f32), Metronome(bool), Auto(bool,usize,Option<f32>), ResizeNote(usize,usize,usize), AudioSlot(usize), Warp(usize), Fx(usize,f32), Bus(u8), MixerFx(usize,f32), SfLoad, SfRemove, SfPreset(usize), SfPage(i32), TrackPage(usize), PitchPage(usize), ImportSongMidi, ImportLmms, RenameTrack, Autosave, Quit, Smoke(usize), MonitorToggle, CapturePoll, CaptureFinish, ClapEffect, ClapInstrument, LiveClapSelect, LiveClapBypass, LiveClapRemove }
+enum Msg { Play, Pause, Stop, New, Demo, Open, Save, Export, Bpm(u16), Master(f32), Gain(f32), Pan(f32), Voice(usize), Mute(bool), Solo(bool), Select(usize), Step(usize,usize), Bar(usize,usize), Note(usize,usize), Clear, Undo, Redo, Pattern(usize), Session(usize,usize), Scene(usize), MoveClip(usize,usize,usize), MixerGain(usize,f32), MixerPan(usize,f32), TrackMute(usize), TrackSolo(usize), CopyPattern, Length(u8), Velocity(u8), NoteDrag(usize,usize,usize,usize), ImportAudio, RemoveAudio, AudioBar(usize), AudioTrim(bool,f32), AudioFade(u16), Sampler, Synth(usize,f32), Stems, ImportMidi, ExportMidi, MidiConnect, MidiRecord, Midi(u8,u8,u8), Capture, Generate(usize), Key(usize), Audition(u8,u8), Page(usize), Swing(f32), Metronome(bool), Auto(bool,usize,Option<f32>), ResizeNote(usize,usize,usize), AudioSlot(usize), Warp(usize), Fx(usize,f32), Bus(u8), MixerFx(usize,f32), SfLoad, SfRemove, SfPreset(usize), SfPage(i32), TrackPage(usize), PitchPage(usize), ImportSongMidi, ImportLmms, RenameTrack, Autosave, Quit, Smoke(usize), MonitorToggle, CapturePoll, CaptureFinish, ClapEffect, ClapInstrument, LiveClapSelect, LiveClapBypass, LiveClapRemove, CancelExport }
 struct State {
     p: Project, selected: usize, playhead: Arc<AtomicUsize>,
     undo: Vec<Project>, redo: Vec<Project>,
@@ -231,30 +232,9 @@ fn select_live_clap(selected:usize)->Result<Option<live_insert::Config>,String>{
 }
 // Keep project state and generated audio temporary; install only a successful
 // worker result atomically into the user-selected destination.
-fn export_live_master(path:&std::path::Path,p:&Project,mode:Mode,configs:&[live_insert::Config])->Result<(),String>{
-    use std::ffi::OsStr;use rust_gpt_lmms::clap_effect;
-    let rack:Vec<_>=configs.iter().filter(|c|!c.bypass.load(Ordering::Acquire)).map(|c|clap_effect::RackSpec{path:c.path.clone(),index:c.index,track:c.track,instrument:c.instrument,settings:c.settings.clone()}).collect();
-    if rack.is_empty(){return export_wav(path,p,mode);}
-    clap_effect::validate_rack(&rack)?;
-    let tmp=tempfile::tempdir().map_err(|e|e.to_string())?;let project=tmp.path().join("project.rgm");let output=tmp.path().join("master.wav");let settings=tmp.path().join("rack.json");
-    p.save(&project)?;std::fs::write(&settings,serde_json::to_vec(&rack).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
-    let mode=match mode{Mode::Song=>"song",Mode::Pattern=>"pattern",Mode::Session=>"session"};
-    run_worker_timeout(&[OsStr::new("--clap-rack-export"),project.as_os_str(),OsStr::new(mode),settings.as_os_str(),output.as_os_str()],300)?;
-    let dir=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||std::path::Path::new("."));
-    let mut file=tempfile::NamedTempFile::new_in(dir).map_err(|e|e.to_string())?;
-    std::io::copy(&mut std::fs::File::open(&output).map_err(|e|e.to_string())?,file.as_file_mut()).map_err(|e|e.to_string())?;
-    file.as_file().sync_all().map_err(|e|e.to_string())?;file.persist(path).map_err(|e|e.to_string())?;Ok(())
-}
-fn export_live_stems(dir:&std::path::Path,p:&Project,mode:Mode,configs:&[live_insert::Config])->Result<Vec<PathBuf>,String>{
-    use std::ffi::OsStr;use rust_gpt_lmms::clap_effect;
-    let rack:Vec<_>=configs.iter().filter(|c|c.track.is_some()&&!c.bypass.load(Ordering::Acquire)).map(|c|clap_effect::RackSpec{path:c.path.clone(),index:c.index,track:c.track,instrument:c.instrument,settings:c.settings.clone()}).collect();
-    if rack.is_empty(){return export_stems(dir,p,mode);}
-    clap_effect::validate_rack(&rack)?;
-    let tmp=tempfile::tempdir().map_err(|e|e.to_string())?;let project=tmp.path().join("project.rgm");let settings=tmp.path().join("rack.json");
-    p.save(&project)?;std::fs::write(&settings,serde_json::to_vec(&rack).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
-    let mode=match mode{Mode::Song=>"song",Mode::Pattern=>"pattern",Mode::Session=>"session"};
-    run_worker_timeout(&[OsStr::new("--clap-stems"),project.as_os_str(),OsStr::new(mode),settings.as_os_str(),dir.as_os_str()],900)?;
-    Ok((0..TRACKS).map(|i|dir.join(format!("track-{:02}.wav",i+1))).collect())
+fn export_snapshot(configs:&[live_insert::Config],kind:export_job::Kind)->Vec<rust_gpt_lmms::clap_effect::RackSpec>{
+    configs.iter().filter(|c|!c.bypass.load(Ordering::Acquire)&&(!matches!(kind,export_job::Kind::Stems)||c.track.is_some()))
+        .map(|c|rust_gpt_lmms::clap_effect::RackSpec{path:c.path.clone(),index:c.index,track:c.track,instrument:c.instrument,settings:c.settings.clone()}).collect()
 }
 fn route_native_note(configs:&[live_insert::Config],track:usize,key:u8,velocity:u8,playing:bool)->bool{
     if key>=128{return false;}
@@ -419,8 +399,9 @@ fn desktop_main(){
     let shared = Arc::new(Mutex::new((0_u64, initial_snapshot)));
     let mut audio = if smoke{None}else{Audio::new().ok()};
     let mut capture:Option<(usize,usize,bool,devices::Capture,Option<Sink>)>=None;
+    let mut export:Option<export_job::Job>=None;
     let mut midi_input:Option<midir::MidiInputConnection<()>>=None;
-    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC16");
+    let mut win = Window::new(80,50,1120,768,"Rust GPT LMMS — 1.0 RC17");
     win.set_color(c(BG));
     let mut viewport=fltk::group::Scroll::new(0,0,1120,768,"");
     viewport.set_type(fltk::group::ScrollType::Both);
@@ -770,7 +751,8 @@ fn desktop_main(){
     let _clear=button(822,678,130,"Clear pattern",s,Msg::Clear);
     let _undo=button(958,678,70,"Undo",s,Msg::Undo);
     let _redo=button(1034,678,70,"Redo",s,Msg::Redo);
-    let mut status=frame(12,723,1096,27,""); status.set_align(Align::Left|Align::Inside);
+    let mut status=frame(12,723,866,27,""); status.set_align(Align::Left|Align::Inside);
+    let mut cancel_export=button(886,721,218,"Cancel export",s,Msg::CancelExport);cancel_export.deactivate();
     status.set_label(if audio.is_some() {"Ready • Demo loaded. Edit while playing; mixer changes apply live."} else {"No audio device detected. Editing and WAV export still work."});
     viewport.end();win.resizable(&viewport);win.end();win.set_callback(move |_|s.send(Msg::Quit));win.show();
     let mut saved_revision=None;
@@ -790,6 +772,14 @@ fn desktop_main(){
     while application.wait() {
         while let Some(m)=r.recv() {
             let current_mode=match mode.value(){1=>Mode::Song,2=>Mode::Session,_=>Mode::Pattern};
+            if matches!(m,Msg::CancelExport){if let Some(job)=&export{job.cancel();status.set_label("Cancelling export…");}continue;}
+            if matches!(m,Msg::CapturePoll){
+                if let Some(job)=&export{
+                    if let Some(result)=job.poll(){status.set_label(&match result{Ok(s)=>s,Err(e)=>format!("Export: {e}")});export=None;cancel_export.set_label("Cancel export");cancel_export.deactivate();}
+                    else{cancel_export.set_label(&format!("{} • {}s",if job.cancelling(){"Cancelling"}else{"Cancel export"},job.seconds()));}
+                }
+            }
+            if matches!(m,Msg::Quit)&&export.is_some(){status.set_label("Export running. Cancel export or wait for completion before closing.");continue;}
             let mut st=state.borrow_mut();
             if matches!(m,Msg::CapturePoll){if let Some((_,_,synced,c,_))=&capture{st.record_seconds=c.seconds();let end=*synced&&audio.as_ref().and_then(|a|a.sink.as_ref()).is_none_or(|s|s.empty());if c.full()||c.failed()||end||st.record_gate.load(Ordering::Acquire)==devices::CANCEL{s.send(Msg::CaptureFinish);}editor.redraw();}continue;}
             if st.recording&&matches!(m,Msg::Play|Msg::Pause|Msg::Undo|Msg::Redo|Msg::Generate(_)|Msg::ImportSongMidi|Msg::ImportLmms|Msg::SfLoad|Msg::SfRemove|Msg::SfPreset(_)|Msg::Bpm(_)){status.set_label("Finish recording before restarting or replacing the song/instrument");continue;}
@@ -816,11 +806,16 @@ fn desktop_main(){
                     }
                 },
                 Msg::Save => match save_dialog(&st.p){Ok(true)=>{unsaved=false;remove_recovery(recovery.as_deref());saved_revision=None;status.set_label("Project saved");},Ok(false)=>{},Err(e)=>status.set_label(&format!("Save failed: {e}"))},
-                Msg::Quit|Msg::Autosave|Msg::Smoke(_)|Msg::CapturePoll=>unreachable!(),
-                Msg::Export => if let Some(path)=file(true,"*.wav") {
-                    let path=with_ext(path,"wav");
-                    let result=export_live_master(&path,&st.p,current_mode,&st.live_clap);
-                    status.set_label(&match result{Ok(())=>"Stereo WAV exported".into(),Err(e)=>format!("Export failed: {e}")});
+                Msg::Quit|Msg::Autosave|Msg::Smoke(_)|Msg::CapturePoll|Msg::CancelExport=>unreachable!(),
+                Msg::Export => {
+                    if export.is_some(){status.set_label("An export is already running");}
+                    else if let Some(path)=file(true,"*.wav"){
+                        let kind=export_job::Kind::Wav;
+                        match export_job::Job::start(with_ext(path,"wav"),st.p.clone(),current_mode,export_snapshot(&st.live_clap,kind),kind){
+                            Ok(job)=>{export=Some(job);cancel_export.activate();status.set_label("Rendering WAV from project snapshot…");},
+                            Err(e)=>status.set_label(&e)
+                        }
+                    }
                 },
                 Msg::ImportMidi=>if let Some(path)=file(false,"*.mid"){match rust_gpt_lmms::midi::import_pattern(&path){Ok((p,r))=>{if r.notes>0{st.p.tracks[t].set_pattern(slot,p);if st.p.tracks[t].voice.drum(){st.p.tracks[t].voice=Voice::Sine;}dirty=true;status.set_label(&format!("Imported {} notes; {} outside grid",r.notes,r.ignored));}else{status.set_label("No melodic notes in first bar and pitch range");}},Err(e)=>status.set_label(&format!("MIDI import failed: {e}"))}},
                 Msg::ExportMidi=>if let Some(path)=file(true,"*.mid"){status.set_label(&match rust_gpt_lmms::midi::export(&with_ext(path,"mid"),&st.p,current_mode){Ok(())=>"MIDI file exported".into(),Err(e)=>format!("MIDI export failed: {e}")});},
@@ -913,7 +908,16 @@ fn desktop_main(){
                 Msg::AudioFade(v)=>if let Some(a)=st.p.tracks[t].clip_mut(aslot){a.fade=v;dirty=true;},
                 Msg::Sampler=>if let Some(a)=st.p.tracks[t].clip_mut(aslot){a.sampler=!a.sampler;dirty=true;},
                 Msg::Synth(i,v)=>{let a=&mut st.p.tracks[t].synth;match i{0=>a.attack=(v*2.).max(0.001),1=>a.decay=(v*2.).max(0.001),2=>a.sustain=v,3=>a.release=(v*2.).max(0.001),4=>a.cutoff=v,5=>a.delay=v,_=>{}}dirty=true;}
-                Msg::Stems=>{let mut d=dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseDir);d.show();let path=d.filename();if !path.as_os_str().is_empty(){status.set_label(&match export_live_stems(&path,&st.p,current_mode,&st.live_clap){Ok(v)=>format!("Exported {} stems",v.len()),Err(e)=>format!("Stem export failed: {e}")});}}
+                Msg::Stems=>{
+                    if export.is_some(){status.set_label("An export is already running");}
+                    else{let mut d=dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseDir);d.show();let path=d.filename();if !path.as_os_str().is_empty(){
+                        let kind=export_job::Kind::Stems;
+                        match export_job::Job::start(path,st.p.clone(),current_mode,export_snapshot(&st.live_clap,kind),kind){
+                            Ok(job)=>{export=Some(job);cancel_export.activate();status.set_label("Rendering track stems from project snapshot…");},
+                            Err(e)=>status.set_label(&e)
+                        }
+                    }}
+                }
                 Msg::Play => {
                     if audio.is_none(){ audio=Audio::new().ok(); }
                     if let Some(a)=audio.as_mut() {
@@ -971,7 +975,7 @@ fn desktop_main(){
             }
             refresh(&st,&mut selected,&mut voice,&mut gain,&mut pan,&mut mute,&mut solo,&mut bpm,&mut master);
             pattern.set_value(st.p.preview as i32);page.set_value(st.page as i32);track_page.set_value(st.track_page as i32);pitch_page.set_value(st.pitch_page as i32);swing.set_value(st.p.swing as f64);metro.set_value(st.p.metronome);
-            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC16 *"}else{"Rust GPT LMMS — 1.0 RC16"});
+            win.set_label(if unsaved{"Rust GPT LMMS — 1.0 RC17 *"}else{"Rust GPT LMMS — 1.0 RC17"});
             drop(st); editor.redraw();
         }
     }

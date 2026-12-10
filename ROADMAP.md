@@ -83,3 +83,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC16 multiple instruments and stem export
 - RC14 and RC15 both passed Windows/Linux/core and publication. RC16 removes the single live native instrument restriction, supports native instrument state/parameter preset recall and plugin-inclusive staged track stems. Master inserts remain excluded from stems. Native GUI, VST3, third-party plugin compatibility and physical hardware validation remain release gates.
+
+## RC17 export responsiveness
+- Move all WAV/stem exports to a dedicated supervised worker with immutable snapshot, elapsed time, explicit cancellation, parent-owned staging and no-clobber stem install. Add cancellation/collision tests. Native editor windows, VST3 and physical hardware remain open.

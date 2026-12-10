@@ -339,3 +339,51 @@ pub unsafe fn render_instrument(path:&Path,index:u32,request:&InstrumentRequest)
 #[cfg(test)]mod instrument_tests{use super::*;
 #[test]fn swing_schedule_and_velocity(){let mut p=super::super::Pattern::default();p.notes[0][1]=true;p.lengths[0][1]=2;p.velocities[0][1]=64;let r=InstrumentRequest{pattern:p,bpm:120,swing:0.2};let(n,e)=r.schedule().unwrap();assert_eq!(n,88200);assert_eq!(e.len(),2);assert_eq!(e[0].0,6615);assert_eq!(e[1].0,17639);assert!((e[0].1.velocity-64./127.).abs()<1e-10);assert_eq!(e[0].1.key,super::super::LOW_NOTE as i16);}
 }
+
+/// Fixed-size float stereo protocol for the live master worker. The parent
+/// owns deadlines and can terminate the worker. No file paths in the protocol.
+pub const STREAM_BLOCK:usize=BLOCK;
+pub type StreamBlock=[[f32;2];STREAM_BLOCK];
+pub fn read_block(r:&mut impl std::io::Read)->std::io::Result<Option<StreamBlock>>{
+    let mut bytes=[0u8;BLOCK*8];match r.read(&mut bytes[..1])?{0=>return Ok(None),_=>{}}
+    r.read_exact(&mut bytes[1..])?;
+    let mut out=[[0.;2];BLOCK];for(i,b)in bytes.chunks_exact(8).enumerate(){out[i]=[f32::from_le_bytes(b[..4].try_into().unwrap()),f32::from_le_bytes(b[4..].try_into().unwrap())];}
+    Ok(Some(out))
+}
+pub fn write_block(w:&mut impl std::io::Write,b:&StreamBlock)->std::io::Result<()>{
+    let mut bytes=[0u8;BLOCK*8];for(i,x)in b.iter().enumerate(){bytes[i*8..i*8+4].copy_from_slice(&x[0].to_le_bytes());bytes[i*8+4..i*8+8].copy_from_slice(&x[1].to_le_bytes());}
+    w.write_all(&bytes)?;w.flush()
+}
+/// # Safety
+/// This executes explicitly trusted native code; invoke only in a worker.
+/// Default-parameter stereo effect, persistent instance, fixed block size.
+/// A changing latency or restart ends the worker and triggers dry fallback.
+pub unsafe fn stream_effect(path:&Path,index:u32,reader:&mut impl std::io::Read,writer:&mut impl std::io::Write)->Result<(),String>{
+    let entry=Entry::open(path)?;let factory=entry.factory()?;
+    let d=list(factory)?.into_iter().find(|d|d.index==index).ok_or("Plugin index unavailable")?;
+    let mut requests=Requests{restart:AtomicBool::new(false),callback:AtomicBool::new(false)};
+    let host=host_for(&mut requests);let mut instance=instance_for(factory,&host,&d.id)?;
+    let p=instance.raw;let raw=&*p;validate_ports(p)?;
+    if raw.deactivate.is_none()||raw.stop_processing.is_none(){return Err("Incomplete lifecycle".into());}
+    if !raw.activate.ok_or("Missing activation")?(p,super::RATE as f64,1,BLOCK as u32){return Err("Activation failed".into());}instance.active=true;
+    let delay=latency(p)?;
+    if !raw.start_processing.ok_or("Missing start callback")?(p){return Err("Start failed".into());}instance.started=true;
+    let run=raw.process.ok_or("Missing process callback")?;
+    writer.write_all(b"RGM1").and_then(|_|writer.write_all(&(delay as u32).to_le_bytes())).and_then(|_|writer.flush()).map_err(|e|e.to_string())?;
+    let events=clap_input_events{ctx:ptr::null_mut(),size:Some(event_count),get:Some(event_get)};
+    let out_events=clap_output_events{ctx:ptr::null_mut(),try_push:Some(event_push)};
+    let mut input=[[0.;BLOCK];2];let mut result=[[0.;BLOCK];2];let mut time=0i64;
+    while let Some(block)=read_block(reader).map_err(|e|e.to_string())?{
+        if requests.restart.load(Ordering::Acquire){return Err("Plugin requested restart".into());}
+        if requests.callback.swap(false,Ordering::AcqRel){if let Some(f)=raw.on_main_thread{f(p);}}
+        for ch in 0..2{result[ch].fill(0.);for i in 0..BLOCK{let v=block[i][ch];if !v.is_finite(){return Err("Invalid input".into());}input[ch][i]=v.clamp(-1.,1.);}}
+        let mut a=[input[0].as_mut_ptr(),input[1].as_mut_ptr()];let mut b=[result[0].as_mut_ptr(),result[1].as_mut_ptr()];
+        let ib=clap_audio_buffer{data32:a.as_mut_ptr(),data64:ptr::null_mut(),channel_count:2,latency:0,constant_mask:0};
+        let mut ob=clap_audio_buffer{data32:b.as_mut_ptr(),data64:ptr::null_mut(),channel_count:2,latency:0,constant_mask:0};
+        let q=clap_process{steady_time:time,frames_count:BLOCK as u32,transport:ptr::null(),audio_inputs:&ib,audio_outputs:&mut ob,audio_inputs_count:1,audio_outputs_count:1,in_events:&events,out_events:&out_events};
+        if run(p,&q)==CLAP_PROCESS_ERROR||requests.restart.load(Ordering::Acquire)||latency(p)?!=delay{return Err("Plugin processing/reconfiguration failed".into());}
+        let mut out=[[0.;2];BLOCK];for ch in 0..2{for i in 0..BLOCK{let v=result[ch][if ob.constant_mask&(1u64<<ch)!=0{0}else{i}];if !v.is_finite(){return Err("Non-finite plugin output".into());}out[i][ch]=v.clamp(-1.,1.);}}
+        write_block(writer,&out).map_err(|e|e.to_string())?;time=time.saturating_add(BLOCK as i64);
+    }
+    drop(instance);Ok(())
+}

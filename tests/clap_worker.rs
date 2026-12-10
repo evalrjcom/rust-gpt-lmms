@@ -45,3 +45,17 @@ fn fixture_worker_lifecycle_and_audio(){
     assert_eq!(x[6615],[ -16384,-16384]);assert_eq!(x[11026],[8192,8192]);assert!(x[17639..].iter().all(|v|*v==[0,0]));
     assert!(!std::process::Command::new(app).arg("--clap-instrument").arg(&path).arg("0").arg(&req).arg(&out).status().unwrap().success());
 }
+
+#[test]fn persistent_effect_stream_keeps_state_across_blocks(){
+    use std::{io::Read,process::{Command,Stdio}};
+    use rust_gpt_lmms::clap_effect::{read_block,write_block,STREAM_BLOCK};
+    let Some(path)=std::env::var_os("RGM_CLAP_FIXTURE")else{return;};let path=std::fs::canonicalize(path).unwrap();
+    let mut child=Command::new(env!("CARGO_BIN_EXE_rust-gpt-lmms")).arg("--clap-stream").arg(path).arg("0").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input=child.stdin.take().unwrap();let mut output=child.stdout.take().unwrap();let mut hello=[0;8];output.read_exact(&mut hello).unwrap();
+    assert_eq!(&hello[..4],b"RGM1");assert_eq!(u32::from_le_bytes(hello[4..].try_into().unwrap()),7);
+    let first=[[0.5,-0.25];STREAM_BLOCK];write_block(&mut input,&first).unwrap();let a=read_block(&mut output).unwrap().unwrap();
+    assert_eq!(a[..7],[[0.;2];7]);assert_eq!(a[7..],[[0.25,-0.125];STREAM_BLOCK-7]);
+    let second=[[0.;2];STREAM_BLOCK];write_block(&mut input,&second).unwrap();let b=read_block(&mut output).unwrap().unwrap();
+    assert_eq!(b[..7],[[0.25,-0.125];7]);assert_eq!(b[7..],[[0.;2];STREAM_BLOCK-7]);
+    drop(input);assert!(child.wait().unwrap().success());
+}

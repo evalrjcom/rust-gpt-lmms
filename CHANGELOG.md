@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.10 — experimental live master CLAP insert
+- Persistent stereo CLAP worker, fixed-size float protocol, bounded nonblocking audio queues.
+- Latency-aligned dry bypass/fallback and worker timeout/reaping; session-only master preview.
+- Persistent native fixture stream and queue deadline tests.
+
+
 ## 1.0.0-rc.9 — offline CLAP instruments
 - Render selected patterns through a trusted stereo CLAP instrument into an undoable audio clip.
 - Sample-offset note events, note length, velocity, swing, and fixed latency alignment.

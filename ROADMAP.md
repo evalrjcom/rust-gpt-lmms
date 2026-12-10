@@ -62,3 +62,6 @@ Do not label a release stable v1.0.0 just by changing the version number. Publis
 
 ## RC9 instrument milestone
 - RC8 published with both desktop CI jobs successful. RC9 adds offline CLAP instrument pattern rendering, polyphonic note events and swing timing, with fixture tests. No realtime native instrument or insert host yet. VST3 and hardware validation remain open.
+
+## RC10 live preview milestone
+- RC9 core and both desktop jobs passed. RC10 introduces experimental session-only master CLAP preview, bounded worker queues, delayed dry bypass/fallback and fixed latency alignment. It does not yet provide per-channel effects, realtime instruments, export parity, native editors or VST3. Hardware calibration and third-party compatibility remain open.

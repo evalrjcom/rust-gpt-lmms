@@ -1,0 +1,111 @@
+//! Bounded, fail-open master preview insert. Native DSP lives in a child.
+//! The audio thread only performs fixed-size copies and nonblocking queue
+//! operations. No pipes, locks, waiting or plugin calls on the audio callback.
+use std::{path::Path,io::Read,process::{Command,Stdio},sync::{Arc,atomic::{AtomicBool,Ordering},mpsc::{self,SyncSender,Receiver,TryRecvError}},time::{Duration,Instant}};
+use rust_gpt_lmms::clap_effect::{self,StreamBlock,STREAM_BLOCK as N};
+const BLOCKS:usize=8;
+type Packet=(u64,StreamBlock);
+const SILENCE:StreamBlock=[[0.;2];N];
+#[derive(Clone)]
+pub struct Config{pub path:std::path::PathBuf,pub index:u32,pub name:String,pub bypass:Arc<AtomicBool>,pub failed:Arc<AtomicBool>}
+pub struct Insert{
+    tx:SyncSender<Packet>,rx:Receiver<Packet>,stop:Arc<AtomicBool>,failed:Arc<AtomicBool>,bypass:Arc<AtomicBool>,
+    dry:Box<[StreamBlock;BLOCKS]>,delay:Vec<[f32;2]>,delay_pos:usize,latency:usize,
+    input:StreamBlock,wet:StreamBlock,output:StreamBlock,pending:Option<Packet>,seq:u64,at:usize
+}
+impl Insert{
+    pub fn start(config:&Config)->Result<Self,String>{
+        config.failed.store(false,Ordering::Release);
+        let mut child=Command::new(std::env::current_exe().map_err(|e|e.to_string())?)
+            .arg("--clap-stream").arg(&config.path).arg(config.index.to_string())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e|e.to_string())?;
+        let mut input=child.stdin.take().ok_or("No worker stdin")?;
+        let mut output=child.stdout.take().ok_or("No worker stdout")?;
+        let(tx,requests)=mpsc::sync_channel::<Packet>(BLOCKS*2);
+        let(responses,rx)=mpsc::sync_channel::<Packet>(BLOCKS*2);
+        let(ready,wait)=mpsc::sync_channel::<Result<usize,String>>(1);
+        let stop=Arc::new(AtomicBool::new(false));let busy=Arc::new(AtomicBool::new(true));
+        let io_stop=stop.clone();let io_busy=busy.clone();let io_failed=config.failed.clone();
+        let io=std::thread::spawn(move||{
+            let result=(||->Result<(),String>{
+                let mut header=[0u8;8];output.read_exact(&mut header).map_err(|e|e.to_string())?;
+                if &header[..4]!=b"RGM1"{return Err("Invalid worker handshake".into());}
+                let latency=u32::from_le_bytes(header[4..].try_into().unwrap())as usize;
+                if latency>88200{return Err("Unsupported worker latency".into());}
+                io_busy.store(false,Ordering::Release);let _=ready.try_send(Ok(latency));
+                while !io_stop.load(Ordering::Acquire){
+                    match requests.recv_timeout(Duration::from_millis(50)){
+                        Ok((id,block))=>{io_busy.store(true,Ordering::Release);
+                            clap_effect::write_block(&mut input,&block).map_err(|e|e.to_string())?;
+                            let wet=clap_effect::read_block(&mut output).map_err(|e|e.to_string())?.ok_or("Worker closed")?;
+                            io_busy.store(false,Ordering::Release);
+                            responses.try_send((id,wet)).map_err(|_|"Worker response queue full")?;
+                        },
+                        Err(mpsc::RecvTimeoutError::Timeout)=>{},Err(_)=>break
+                    }
+                }Ok(())
+            })();
+            if let Err(e)=result{let _=ready.try_send(Err(e));if !io_stop.load(Ordering::Acquire){io_failed.store(true,Ordering::Release);}}
+        });
+        // The supervisor owns and reaps the process; dropping the audio
+        // source only raises an atomic flag. A hung pipe is interrupted by kill.
+        let supervisor_stop=stop.clone();let supervisor_failed=config.failed.clone();
+        std::thread::spawn(move||{
+            let mut busy_since=Some(Instant::now());
+            loop{
+                if supervisor_stop.load(Ordering::Acquire)||supervisor_failed.load(Ordering::Acquire){break;}
+                match child.try_wait(){Ok(Some(_))|Err(_)=>{supervisor_failed.store(true,Ordering::Release);break;},Ok(None)=>{}}
+                if busy.load(Ordering::Acquire){let t=busy_since.get_or_insert_with(Instant::now);if t.elapsed()>Duration::from_secs(5){supervisor_failed.store(true,Ordering::Release);break;}}
+                else{busy_since=None;}
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            supervisor_stop.store(true,Ordering::Release);let _=child.kill();let _=child.wait();let _=io.join();
+        });
+        let latency=match wait.recv_timeout(Duration::from_secs(6)){Ok(Ok(n))=>n,Ok(Err(e))=>{stop.store(true,Ordering::Release);return Err(e);},Err(_)=>{stop.store(true,Ordering::Release);return Err("CLAP worker initialization timed out".into());}};
+        Ok(Self::new(tx,rx,stop,config.failed.clone(),config.bypass.clone(),latency))
+    }
+    fn new(tx:SyncSender<Packet>,rx:Receiver<Packet>,stop:Arc<AtomicBool>,failed:Arc<AtomicBool>,bypass:Arc<AtomicBool>,latency:usize)->Self{
+        Self{tx,rx,stop,failed,bypass,dry:Box::new([SILENCE;BLOCKS]),delay:vec![[0.;2];latency],delay_pos:0,latency,input:SILENCE,wet:SILENCE,output:SILENCE,pending:None,seq:0,at:0}
+    }
+    pub fn tail_frames(&self)->usize{BLOCKS*N+self.latency}
+    fn pick_block(&mut self){
+        let ring=(self.seq%BLOCKS as u64)as usize;
+        self.output=self.dry[ring];self.wet=self.output;
+        if self.seq<BLOCKS as u64||self.failed.load(Ordering::Acquire){return;}
+        let want=self.seq-BLOCKS as u64;
+        loop{
+            let packet=match self.pending.take(){Some(p)=>p,None=>match self.rx.try_recv(){Ok(p)=>p,Err(TryRecvError::Empty)|Err(TryRecvError::Disconnected)=>{self.failed.store(true,Ordering::Release);return;}}};
+            if packet.0<want{continue;}
+            if packet.0>want{self.pending=Some(packet);self.failed.store(true,Ordering::Release);return;}
+            self.wet=packet.1;return;
+        }
+    }
+    pub fn frame(&mut self,x:[f32;2])->[f32;2]{
+        if self.at==0{self.pick_block();}
+        let y=if self.bypass.load(Ordering::Relaxed)||self.failed.load(Ordering::Acquire){self.output[self.at]}else{self.wet[self.at]};
+        let delayed=if self.delay.is_empty(){x}else{let v=self.delay[self.delay_pos];self.delay[self.delay_pos]=x;self.delay_pos=(self.delay_pos+1)%self.delay.len();v};
+        self.dry[(self.seq%BLOCKS as u64)as usize][self.at]=delayed;self.input[self.at]=x;
+        self.at+=1;
+        if self.at==N{
+            if !self.failed.load(Ordering::Acquire)&&self.tx.try_send((self.seq,self.input)).is_err(){self.failed.store(true,Ordering::Release);}
+            self.seq=self.seq.wrapping_add(1);self.at=0;
+        }y
+    }
+}
+impl Drop for Insert{fn drop(&mut self){self.stop.store(true,Ordering::Release);}}
+#[cfg(test)]mod tests{use super::*;
+#[test]fn bypass_and_deadline_keep_dry_aligned(){
+    let(tx,req)=mpsc::sync_channel(BLOCKS*2);let(res,rx)=mpsc::sync_channel(BLOCKS*2);let failed=Arc::new(AtomicBool::new(false));let bypass=Arc::new(AtomicBool::new(false));
+    let mut x=Insert::new(tx,rx,Arc::new(AtomicBool::new(false)),failed.clone(),bypass.clone(),0);
+    for b in 0..BLOCKS{for _ in 0..N{assert_eq!(x.frame([0.5,0.25]),[0.;2]);}let(id,data)=req.try_recv().unwrap();assert_eq!(id,b as u64);res.try_send((id,data.map(|s|[s[0]*0.5,s[1]*0.5]))).unwrap();}
+    for _ in 0..N{assert_eq!(x.frame([0.5,0.25]),[0.25,0.125]);}
+    bypass.store(true,Ordering::Relaxed);for _ in 0..N{assert_eq!(x.frame([0.5,0.25]),[0.5,0.25]);}
+    bypass.store(false,Ordering::Relaxed);
+    for _ in 2..BLOCKS{for _ in 0..N{x.frame([0.5,0.25]);}}
+    assert_eq!(x.frame([0.5,0.25]),[0.5,0.25]);assert!(failed.load(Ordering::Acquire));
+}
+#[test]fn plugin_latency_matches_dry_delay(){
+    let(tx,_)=mpsc::sync_channel(BLOCKS*2);let(_,rx)=mpsc::sync_channel(BLOCKS*2);
+    let failed=Arc::new(AtomicBool::new(true));let mut x=Insert::new(tx,rx,Arc::new(AtomicBool::new(false)),failed,Arc::new(AtomicBool::new(false)),7);
+    for n in 0..BLOCKS*N+8{let y=x.frame(if n==0{[0.7,0.4]}else{[0.;2]});assert_eq!(y,if n==BLOCKS*N+7{[0.7,0.4]}else{[0.;2]});}
+}}

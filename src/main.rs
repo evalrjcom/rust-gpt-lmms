@@ -180,8 +180,11 @@ fn apply_clap_effect(clip:&AudioClip)->Result<Option<AudioClip>,String>{
         _=>return Ok(None)
     }
     settings.validate()?;if settings.plugin_id!=d.id{return Err("Preset belongs to another plugin".into());}
-    if dialog::choice2_default("Save these parameter settings for reuse?","Cancel","Render only","Save preset")==Some(2){
-        if let Some(p)=file(true,"*.rgpreset"){clap_effect::save_settings(&with_ext(p,"rgpreset"),&settings)?;}
+    for &(id,v) in &settings.values{let p=params.iter().find(|p|p.id==id).ok_or("Preset references an unavailable parameter")?;if v<p.min||v>p.max||(p.stepped&&v.fract()!=0.){return Err(format!("Preset value invalid for {}",p.name));}}
+    match dialog::choice2_default("Save these parameter settings for reuse?","Cancel","Render only","Save preset"){
+        Some(1)=>{},
+        Some(2)=>{let Some(p)=file(true,"*.rgpreset")else{return Ok(None);};clap_effect::save_settings(&with_ext(p,"rgpreset"),&settings)?;},
+        _=>return Ok(None),
     }
     clap_effect::save_settings(&config,&settings)?;
     let pcm:Vec<[i16;2]>=(0..clip.frames()).map(|i|clip.sample(i).unwrap_or([0.;2]).map(|x|(x.clamp(-1.,32767./32768.)*32768.).round()as i16)).collect();

@@ -337,7 +337,14 @@ fn render_stress()->Result<(),String>{
 }
 fn main() {
     if std::env::args_os().any(|a|a=="--render-stress-test"){if let Err(e)=render_stress(){eprintln!("{e}");std::process::exit(1);}return;}
-    if let Some(result)=plugin_worker(){if let Err(e)=result{eprintln!("CLAP: {e}");std::process::exit(1);}return;}
+    // Large project deserialization and render construction need more than
+    // the default Windows executable stack in debug builds.
+    if std::env::args_os().nth(1).is_some_and(|a|a.to_string_lossy().starts_with("--clap-")){
+        let result=std::thread::Builder::new().name("clap-worker".into()).stack_size(16*1024*1024)
+            .spawn(||plugin_worker().unwrap_or_else(||Err("Unknown CLAP command".into())))
+            .map_err(|e|e.to_string()).and_then(|h|h.join().map_err(|_|"CLAP worker panicked".to_string())).and_then(|r|r);
+        if let Err(e)=result{eprintln!("CLAP: {e}");std::process::exit(1);}return;
+    }
     if std::env::args().any(|a|a=="--audio-smoke-test"){
         if let Err(e)=audio_smoke(){eprintln!("{e}");std::process::exit(1);}return;
     }
